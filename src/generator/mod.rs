@@ -376,15 +376,18 @@ mod tests {
 
     #[test]
     fn passphrase_options_capitalize_and_number() {
+        // Some list words contain '-' ("felt-tip"), so split on a separator none of them has.
+        assert!(words().iter().all(|w| !w.contains('.')));
         let o = PassphraseOptions {
             words: 4,
+            separator: ".".into(),
             capitalize: true,
             include_number: true,
-            ..Default::default()
         };
         let p = generate_passphrase(&o).unwrap();
+        assert_eq!(p.split('.').count(), 4);
         assert!(p
-            .split('-')
+            .split('.')
             .all(|w| w.chars().next().is_some_and(char::is_uppercase)));
         assert_eq!(p.chars().filter(char::is_ascii_digit).count(), 1);
     }
