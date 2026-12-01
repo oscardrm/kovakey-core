@@ -55,7 +55,8 @@ const RULES: &[Rule] = &[
             "sdk",
         ],
         item_types: &["dev_secret"],
-        field_kinds: &["key", "env", "hash"],
+        // Not "key": identity numbers, license keys and connection strings use that kind too.
+        field_kinds: &["env", "hash"],
     },
     Rule {
         tag: "#server",
@@ -260,5 +261,19 @@ mod tests {
             names(suggest_tags("GITHUB", None, "credential", &[])),
             ["#dev"]
         );
+    }
+
+    #[test]
+    fn only_developer_secret_presets_suggest_dev() {
+        for preset in crate::presets::PRESETS {
+            let kinds: Vec<&str> = preset.fields.iter().map(|f| f.kind.as_str()).collect();
+            let tags = names(suggest_tags("Mine", None, preset.key, &kinds));
+            assert_eq!(
+                tags.contains(&"#dev"),
+                preset.key == "dev_secret",
+                "{}",
+                preset.key
+            );
+        }
     }
 }
