@@ -120,8 +120,15 @@ impl<S: VaultStore> Session<S> {
         if self.header.is_member() {
             return Err(Error::InvalidInput);
         }
+        // Prefer the newest post-quantum key (ADR 0053); an account with only classical keys
+        // signs with its newest one.
         let keys = self.store()?.live_identity_keys()?;
-        let newest = keys.last().ok_or(Error::NotFound)?;
+        let newest = keys
+            .iter()
+            .rev()
+            .find(|k| k.public_key.len() != member_keys::MEMBER_KEY_LEN)
+            .or_else(|| keys.last())
+            .ok_or(Error::NotFound)?;
         IdentityKey::from_bytes(&newest.private_key)
     }
 
@@ -164,12 +171,20 @@ impl<S: VaultStore> Session<S> {
     /// use and stored inside this (personal, password) vault, so it syncs to the person's other
     /// devices and the Recovery Key restores it. The private key never leaves the core. On a
     /// member vault this is [`Error::InvalidInput`].
+    ///
+    /// Returns the newest post-quantum identity key (ADR 0053). An account that only has
+    /// classical (X25519, pre-ADR 0053) keys gets a new post-quantum one; the old keys stay live
+    /// so wraps made for them keep opening until the vaults are re-keyed. Hosts publish the
+    /// returned key.
     pub fn member_public_key(&mut self, now_ms: i64) -> Result<MemberPublicKey> {
         if self.header.is_member() {
             return Err(Error::InvalidInput);
         }
-        if let Some(newest) = self.store()?.live_identity_public_keys()?.last() {
-            return MemberPublicKey::from_bytes(newest);
+        for public in self.store()?.live_identity_public_keys()?.iter().rev() {
+            let key = MemberPublicKey::from_bytes(public)?;
+            if key.is_post_quantum() {
+                return Ok(key);
+            }
         }
         let identity = IdentityKey::generate()?;
         let public = identity.public_key();
@@ -961,6 +976,107 @@ mod tests {
         let snap = a1.store().unwrap().snapshot().unwrap();
         assert!(format!("{:?}", snap.identity_keys).contains("<redacted>"));
     }
+    #[test]
+    fn a_classical_only_account_gets_a_pq_key_and_keeps_the_old_one_live() {
+        let (mut alice, _) = new_mem();
+        // An account made before ADR 0053: one classical identity key.
+        let old = IdentityKey::generate_classical().unwrap();
+        let old_pk = old.public_key();
+        alice
+            .write(1, |st, ctx| {
+                st.add_identity_key(ctx, &old.to_bytes(), &old_pk.to_bytes())
+            })
+            .unwrap();
+        assert_eq!(alice.member_key_ids().unwrap(), [old_pk.key_id()]);
+
+        let new_pk = alice.member_public_key(10).unwrap();
+        assert!(new_pk.is_post_quantum());
+        assert_ne!(new_pk.key_id(), old_pk.key_id());
+        let mut ids = alice.member_key_ids().unwrap();
+        ids.sort();
+        let mut want = vec![old_pk.key_id(), new_pk.key_id()];
+        want.sort();
+        assert_eq!(ids, want);
+        // Created only once: the PQ key is now the one published.
+        assert_eq!(alice.member_public_key(11).unwrap(), new_pk);
+        assert_eq!(alice.member_key_ids().unwrap().len(), 2);
+
+        // Alice (PQ sender) wraps for a PQ member: v3, and the member opens it.
+        let (mut bob, _) = new_mem();
+        let bob_pk = bob.member_public_key(2).unwrap();
+        assert!(bob_pk.is_post_quantum());
+        let mut shared = Session::create_member("dev-x", |_| Ok(MemStore::new())).unwrap();
+        add_login(&mut shared, 20, "Wi-Fi", "fake-wifi");
+        let wrap = alice.wrap_member_vault(&shared, &bob_pk).unwrap();
+        assert_eq!(wrap.len(), member_keys::PQ_WRAP_LEN);
+        // The sender is the newest post-quantum key, not the classical one.
+        assert_eq!(
+            member_keys::wrap_sender_key_id(&wrap).unwrap(),
+            new_pk.key_id()
+        );
+        let sealed = shared.export_vault().unwrap();
+        let opened = open_as(
+            &bob,
+            &sealed,
+            &bob_pk,
+            &wrap,
+            std::slice::from_ref(&new_pk),
+            0,
+        )
+        .unwrap();
+        assert_eq!(opened.store().unwrap().list_items().unwrap().len(), 1);
+        // A sender that is only trusted by its old classical key is not accepted.
+        assert_eq!(
+            open_as(
+                &bob,
+                &sealed,
+                &bob_pk,
+                &wrap,
+                std::slice::from_ref(&old_pk),
+                0
+            )
+            .err(),
+            Some(Error::Decryption)
+        );
+
+        // A wrap made v2 for Alice's old classical key still opens with that key id.
+        let owner = IdentityKey::generate().unwrap();
+        let v2 = member_keys::wrap_data_key(
+            &shared.header,
+            &shared.state.as_ref().unwrap().keys,
+            &owner,
+            &old_pk,
+        )
+        .unwrap();
+        assert_eq!(v2.len(), member_keys::WRAP_LEN);
+        let reopened = open_as(&alice, &sealed, &old_pk, &v2, &[owner.public_key()], 0).unwrap();
+        assert_eq!(reopened.store().unwrap().list_items().unwrap().len(), 1);
+        // The new PQ key does not open that v2 wrap.
+        assert_eq!(
+            open_as(&alice, &sealed, &new_pk, &v2, &[owner.public_key()], 0).err(),
+            Some(Error::Decryption)
+        );
+    }
+
+    #[test]
+    fn a_classical_only_account_signs_wraps_with_its_classical_key() {
+        let (mut alice, _) = new_mem();
+        let old = IdentityKey::generate_classical().unwrap();
+        alice
+            .write(1, |st, ctx| {
+                st.add_identity_key(ctx, &old.to_bytes(), &old.public_key().to_bytes())
+            })
+            .unwrap();
+        let shared = Session::create_member("dev-x", |_| Ok(MemStore::new())).unwrap();
+        let classical_member = IdentityKey::generate_classical().unwrap().public_key();
+        let wrap = alice.wrap_member_vault(&shared, &classical_member).unwrap();
+        assert_eq!(wrap.len(), member_keys::WRAP_LEN);
+        assert_eq!(
+            member_keys::wrap_sender_key_id(&wrap).unwrap(),
+            old.public_key().key_id()
+        );
+    }
+
     #[test]
     fn identity_keys_created_on_two_devices_at_once_are_both_kept_after_merge() {
         let (mut a, _) = new_mem();

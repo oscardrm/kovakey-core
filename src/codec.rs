@@ -7,7 +7,12 @@ use crate::models::Snapshot;
 use crate::side_blob::{is_external, sha256_hex};
 
 /// Newest snapshot payload format version this build can read and write.
-pub const SNAPSHOT_FORMAT_VERSION: u8 = 7;
+pub const SNAPSHOT_FORMAT_VERSION: u8 = 8;
+
+/// Version written when the snapshot has identity keys but none of them post-quantum (ADR 0040).
+/// v8 has the same wire shape; it only allows post-quantum identity keys (ADR 0053), so builds
+/// that predate them refuse it with `UnsupportedVersion` instead of failing on the key length.
+const IDENTITY_KEYS_FORMAT_VERSION: u8 = 7;
 
 /// Version written when the snapshot has passkeys but no identity keys (ADR 0020).
 const PASSKEYS_FORMAT_VERSION: u8 = 6;
@@ -41,18 +46,25 @@ pub struct ExternalBlob<'a> {
 /// Resolver for externalized image bytes: `(sha256_hex, size) -> bytes`.
 pub type ImageResolver<'a> = dyn FnMut(&str, u64) -> Result<Zeroizing<Vec<u8>>> + 'a;
 
-/// Serialize `snapshot` at v7 if it has identity keys, v6 if it has passkeys, v5 if it has attachments, else v4 (v2 = the frozen v1 payload followed by
+/// Serialize `snapshot` at v8 if it has post-quantum identity keys, v7 if it has identity keys, v6 if it has passkeys, v5 if it has attachments, else v4 (v2 = the frozen v1 payload followed by
 /// the category extension: preset keys and category field templates; v3 appends the Trash
 /// extension: the trash time of each trashed item; v4 appends the Vaults extension: each item's
-/// vault and the tombstone time of deleted vaults; v5 appends attachments; v6 appends passkeys; v7 appends identity keys).
+/// vault and the tombstone time of deleted vaults; v5 appends attachments; v6 appends passkeys; v7 appends identity keys; v8 allows post-quantum identity keys in the
+/// same wire shape).
 /// Writing the lowest version that holds the data keeps vaults readable by older builds.
 ///
 /// Image `sha256`/`size` are verified against the bytes (ADR 0001: never trusted on save);
 /// a mismatch is [`Error::InvalidInput`]. Images above the side-blob threshold are replaced by a
 /// reference and returned in [`EncodedSnapshot::external`].
 pub fn encode_snapshot(snapshot: &Snapshot) -> Result<EncodedSnapshot<'_>> {
-    let version = if !snapshot.identity_keys.is_empty() {
+    let version = if snapshot
+        .identity_keys
+        .iter()
+        .any(|k| k.public_key.len() != crate::member_keys::MEMBER_KEY_LEN)
+    {
         SNAPSHOT_FORMAT_VERSION
+    } else if !snapshot.identity_keys.is_empty() {
+        IDENTITY_KEYS_FORMAT_VERSION
     } else if !snapshot.passkeys.is_empty() {
         PASSKEYS_FORMAT_VERSION
     } else if !snapshot.attachments.is_empty() {
@@ -92,7 +104,7 @@ fn encode_at(snapshot: &Snapshot, version: u8) -> Result<EncodedSnapshot<'_>> {
         parts.push(ser(&v6::Ext::from_snapshot(snapshot)?)?);
     }
     if version >= 7 {
-        parts.push(ser(&v7::Ext::from_snapshot(snapshot)?)?);
+        parts.push(ser(&v7::Ext::from_snapshot(snapshot, version >= 8)?)?);
     }
     let mut payload = Zeroizing::new(Vec::with_capacity(parts.iter().map(|p| p.len()).sum()));
     for part in &parts {
@@ -117,7 +129,7 @@ pub fn decode_snapshot(
 ) -> Result<Snapshot> {
     match version {
         1 => v1::decode(bytes, resolve),
-        2..=7 => {
+        2..=8 => {
             let (mut snap, rest) = v1::decode_prefix(bytes, resolve)?;
             let (ext, rest) =
                 postcard::take_from_bytes::<v2::Ext>(rest).map_err(|_| Error::Corrupted)?;
@@ -157,7 +169,7 @@ pub fn decode_snapshot(
             let rest = if version >= 7 {
                 let (ids, rest) =
                     postcard::take_from_bytes::<v7::Ext>(rest).map_err(|_| Error::Corrupted)?;
-                ids.apply(&mut snap)?;
+                ids.apply(&mut snap, version >= 8)?;
                 rest
             } else {
                 rest
@@ -177,7 +189,7 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
     match version {
         1 => v1::external_refs(bytes),
         2..=4 => v1::external_refs_prefix(bytes),
-        5..=7 => {
+        5..=8 => {
             let (mut refs, rest) = v1::external_refs_split(bytes)?;
             let (_, rest) =
                 postcard::take_from_bytes::<v2::Ext>(rest).map_err(|_| Error::Corrupted)?;
@@ -195,7 +207,7 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
             } else {
                 rest
             };
-            // Identity keys (v7) are 32-byte keys, also inline.
+            // Identity keys (v7, v8) are small keys, also inline.
             let rest = if version >= 7 {
                 postcard::take_from_bytes::<v7::Ext>(rest)
                     .map_err(|_| Error::Corrupted)?
@@ -215,7 +227,7 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
 
 /// Whether this build can decode `version`.
 pub fn is_supported_version(version: u8) -> bool {
-    matches!(version, 1..=7)
+    matches!(version, 1..=8)
 }
 
 /// Wire format v1. **Frozen**: postcard is not self-describing, so any change to these types
@@ -1092,7 +1104,7 @@ mod v7 {
     use zeroize::Zeroize;
 
     use crate::error::{Error, Result};
-    use crate::member_keys::{IdentityKey, MEMBER_KEY_LEN};
+    use crate::member_keys::{IdentityKey, MEMBER_KEY_LEN, PQ_MEMBER_KEY_LEN};
     use crate::models::{IdentityKeyRecord, Snapshot};
 
     #[derive(Serialize, Deserialize, Zeroize)]
@@ -1112,9 +1124,18 @@ mod v7 {
         identity_keys: Vec<IdentityKeyW>,
     }
 
-    /// Shape checks shared by encode (`InvalidInput`) and decode (`Corrupted`).
-    fn well_formed(id: &str, private_key: &[u8], public_key: &[u8], deleted: bool) -> bool {
-        if id.is_empty() || public_key.len() != MEMBER_KEY_LEN {
+    /// Shape checks shared by encode (`InvalidInput`) and decode (`Corrupted`). Post-quantum keys
+    /// (ADR 0053) are only allowed at v8 (`allow_pq`).
+    fn well_formed(
+        id: &str,
+        private_key: &[u8],
+        public_key: &[u8],
+        deleted: bool,
+        allow_pq: bool,
+    ) -> bool {
+        let len_ok = public_key.len() == MEMBER_KEY_LEN
+            || (allow_pq && public_key.len() == PQ_MEMBER_KEY_LEN);
+        if id.is_empty() || !len_ok {
             return false;
         }
         if deleted {
@@ -1124,10 +1145,16 @@ mod v7 {
     }
 
     impl Ext {
-        pub fn from_snapshot(s: &Snapshot) -> Result<Self> {
+        pub fn from_snapshot(s: &Snapshot, allow_pq: bool) -> Result<Self> {
             let mut identity_keys = Vec::with_capacity(s.identity_keys.len());
             for k in &s.identity_keys {
-                if !well_formed(&k.id, &k.private_key, &k.public_key, k.deleted_at.is_some()) {
+                if !well_formed(
+                    &k.id,
+                    &k.private_key,
+                    &k.public_key,
+                    k.deleted_at.is_some(),
+                    allow_pq,
+                ) {
                     return Err(Error::InvalidInput);
                 }
                 identity_keys.push(IdentityKeyW {
@@ -1143,9 +1170,15 @@ mod v7 {
             Ok(Self { identity_keys })
         }
 
-        pub fn apply(mut self, snap: &mut Snapshot) -> Result<()> {
+        pub fn apply(mut self, snap: &mut Snapshot, allow_pq: bool) -> Result<()> {
             for w in &mut self.identity_keys {
-                if !well_formed(&w.id, &w.private_key, &w.public_key, w.deleted_at.is_some()) {
+                if !well_formed(
+                    &w.id,
+                    &w.private_key,
+                    &w.public_key,
+                    w.deleted_at.is_some(),
+                    allow_pq,
+                ) {
                     return Err(Error::Corrupted);
                 }
                 snap.identity_keys.push(IdentityKeyRecord {
@@ -1546,7 +1579,7 @@ mod tests {
     fn unknown_versions_are_rejected_before_parsing() {
         let snap = sample(false);
         let enc = encode_snapshot(&snap).unwrap();
-        for v in [0u8, 8, 255] {
+        for v in [0u8, 9, 255] {
             let r = decode_snapshot(v, &enc.payload, &mut no_resolver());
             assert_eq!(r.err(), Some(Error::UnsupportedVersion), "v{v}");
         }
@@ -2074,6 +2107,110 @@ mod tests {
         let enc = encode_snapshot(&snap).unwrap();
         assert_eq!(enc.version, 7);
         assert_eq!(*enc.payload, bytes);
+    }
+
+    // ---- v8: post-quantum identity keys (ADR 0053) ----
+
+    fn pq_identity(id: &str, deleted_at: Option<i64>) -> crate::models::IdentityKeyRecord {
+        let key = crate::member_keys::IdentityKey::generate().unwrap();
+        crate::models::IdentityKeyRecord {
+            id: id.into(),
+            private_key: if deleted_at.is_some() {
+                Vec::new()
+            } else {
+                key.to_bytes().to_vec()
+            },
+            public_key: key.public_key().to_bytes(),
+            created_at: 1_700_000_020_000,
+            updated_at: 1_700_000_021_000,
+            updated_by: "dev-a".into(),
+            deleted_at,
+        }
+    }
+
+    #[test]
+    fn pq_identity_keys_bump_to_v8_and_round_trip() {
+        let mut s = identity_sample(false);
+        s.identity_keys.push(pq_identity("pq-1", None));
+        s.identity_keys
+            .push(pq_identity("pq-2", Some(1_700_000_022_000)));
+        let enc = encode_snapshot(&s).unwrap();
+        assert_eq!(enc.version, 8);
+        assert_eq!(round_trip(&s), s);
+        // Only a PQ key: still v8.
+        let mut only = vaulted_sample(false);
+        only.identity_keys.push(pq_identity("pq-1", None));
+        assert_eq!(encode_snapshot(&only).unwrap().version, 8);
+        assert_eq!(round_trip(&only), only);
+    }
+
+    #[test]
+    fn classical_identity_keys_still_encode_at_v7() {
+        let s = identity_sample(false);
+        assert_eq!(encode_snapshot(&s).unwrap().version, 7);
+        assert_eq!(round_trip(&s), s);
+        // The same payload also decodes under the v8 reader.
+        let enc = encode_snapshot(&s).unwrap();
+        assert_eq!(
+            decode_snapshot(8, &enc.payload, &mut attach_resolver).unwrap(),
+            s
+        );
+    }
+
+    #[test]
+    fn a_v7_reader_rejects_a_v8_payload_with_pq_keys() {
+        let mut s = vaulted_sample(false);
+        s.identity_keys.push(pq_identity("pq-1", None));
+        let enc = encode_snapshot(&s).unwrap();
+        assert_eq!(enc.version, 8);
+        assert_eq!(
+            decode_snapshot(7, &enc.payload, &mut attach_resolver).err(),
+            Some(Error::Corrupted)
+        );
+        // A tombstoned PQ key (public key kept) is rejected by v7 as well.
+        let mut t = vaulted_sample(false);
+        t.identity_keys.push(pq_identity("pq-2", Some(5)));
+        let enc = encode_snapshot(&t).unwrap();
+        assert_eq!(enc.version, 8);
+        assert_eq!(
+            decode_snapshot(7, &enc.payload, &mut attach_resolver).err(),
+            Some(Error::Corrupted)
+        );
+        assert_eq!(round_trip(&t), t);
+    }
+
+    #[test]
+    fn v8_rejects_a_pq_record_whose_private_key_does_not_match_its_public_key() {
+        // On encode.
+        let mut s = vaulted_sample(false);
+        let (a, b) = (pq_identity("pq-1", None), pq_identity("pq-2", None));
+        let mut mismatched = a.clone();
+        mismatched.public_key = b.public_key.clone();
+        s.identity_keys.push(mismatched);
+        assert_eq!(encode_snapshot(&s).err(), Some(Error::InvalidInput));
+
+        // On decode: damage the X-Wing half of the published key inside a valid v8 payload.
+        let mut good = vaulted_sample(false);
+        good.identity_keys.push(a.clone());
+        let enc = encode_snapshot(&good).unwrap();
+        assert_eq!(enc.version, 8);
+        let tail = &a.public_key[crate::member_keys::MEMBER_KEY_LEN..][..64];
+        let mut bytes = enc.payload.to_vec();
+        let at = bytes.windows(tail.len()).position(|w| w == tail).unwrap();
+        bytes[at] ^= 0x01;
+        assert_eq!(
+            decode_snapshot(8, &bytes, &mut attach_resolver).err(),
+            Some(Error::Corrupted)
+        );
+        // Swapping in another key's public part is caught the same way.
+        let mut bytes = enc.payload.to_vec();
+        let full = &a.public_key[..];
+        let at = bytes.windows(full.len()).position(|w| w == full).unwrap();
+        bytes[at..at + full.len()].copy_from_slice(&b.public_key);
+        assert_eq!(
+            decode_snapshot(8, &bytes, &mut attach_resolver).err(),
+            Some(Error::Corrupted)
+        );
     }
 
     #[test]

@@ -612,15 +612,17 @@ impl Drop for Passkey {
 
 /// The account's identity key for shared member vaults (see [`crate::member_keys`]). It travels
 /// inside the encrypted personal vault so every device of the person has it, and the Recovery Key
-/// restores it. `private_key` is the 32-byte X25519 secret, blank once tombstoned; it never leaves
-/// the core. The record is immutable except for its tombstone.
+/// restores it. `private_key` is the serialized [`crate::member_keys::IdentityKey`]: 32 bytes
+/// (X25519) or, since ADR 0053, 64 bytes (X25519 + X-Wing seed); blank once tombstoned; it never
+/// leaves the core. The record is immutable except for its tombstone.
 #[derive(Clone, PartialEq, Eq)]
 pub struct IdentityKeyRecord {
     /// Record id.
     pub id: String,
-    /// X25519 private key. Blank once tombstoned.
+    /// Private key (32 or 64 bytes, see above). Blank once tombstoned.
     pub private_key: Vec<u8>,
-    /// Matching public key (kept so it can be published without loading the secret).
+    /// Matching public key, 32 or 1248 bytes (kept so it can be published without loading the
+    /// secret).
     pub public_key: Vec<u8>,
     /// Creation time, Unix ms UTC.
     pub created_at: i64,
