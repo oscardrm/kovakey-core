@@ -11,12 +11,17 @@
 //! * a second personal vault;
 //! * TOTP codes, but only after [`GRACE_MS`] past the expiry.
 //!
+//! A host can also **pause sync** ([`set_sync_paused`]) whatever the entitlement says: the first
+//! two points above are then refused the same way, while extra vaults and TOTP codes are not
+//! affected.
+//!
 //! Everything local keeps working: opening, editing, reading TOTP secrets, export, and removing
 //! someone's access or deleting a cloud file.
 //!
 //! The **record** ([`crate::models::PremiumRecord`]) is a plain value, not a signed proof: a
 //! modified build can forge it (accepted limit, ADR 0048 point 14).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use crate::error::{Error, Result};
@@ -71,6 +76,7 @@ impl Entitlement {
 }
 
 static GATE: RwLock<Option<Entitlement>> = RwLock::new(None);
+static SYNC_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Set the gate for this process. Hosts call it at launch and whenever the entitlement changes.
 /// `None` stops enforcing (the initial state).
@@ -84,8 +90,28 @@ pub fn gate() -> Option<Entitlement> {
     *GATE.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether sync, shared-vault operations and extra vaults are allowed. Hosts doing their own
-/// cloud I/O (iCloud) check this before uploading.
+/// Pause or resume sync and shared-vault operations for this process, independently of the
+/// gate. Native hosts set it at launch when their build is not an official one.
+pub fn set_sync_paused(paused: bool) {
+    SYNC_PAUSED.store(paused, Ordering::SeqCst);
+}
+
+/// Whether sync and shared-vault operations are allowed: Premium is current and sync is not
+/// paused. Hosts doing their own cloud I/O (iCloud) check this before uploading.
+pub fn sync_is_allowed() -> bool {
+    !SYNC_PAUSED.load(Ordering::SeqCst) && is_active()
+}
+
+/// [`Error::PremiumRequired`] unless [`sync_is_allowed`].
+pub(crate) fn require_sync() -> Result<()> {
+    if sync_is_allowed() {
+        Ok(())
+    } else {
+        Err(Error::PremiumRequired)
+    }
+}
+
+/// Whether the entitlement allows Premium features (sync also needs [`sync_is_allowed`]).
 pub fn is_active() -> bool {
     gate().map_or(true, |e| e.active)
 }

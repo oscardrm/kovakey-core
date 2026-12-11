@@ -24,6 +24,7 @@ struct Gate(#[allow(dead_code)] MutexGuard<'static, ()>);
 impl Drop for Gate {
     fn drop(&mut self) {
         premium::set_gate(None);
+        premium::set_sync_paused(false);
     }
 }
 
@@ -403,4 +404,32 @@ fn merge_and_rekey_is_not_a_way_around_the_gate() {
         .merge_and_rekey_member_vault(&mut shared, &file, &|_| None, std::slice::from_ref(&key))
         .is_err());
     assert!(shared.store().is_err());
+}
+
+#[test]
+fn paused_sync_refuses_merging_but_keeps_vaults_and_totp() {
+    let _g = gate();
+    let mut s = session();
+    let file = s.export_vault().unwrap().file;
+    premium::set_sync_paused(true);
+
+    assert!(!premium::sync_is_allowed());
+    assert!(premium::is_active());
+    assert_eq!(
+        s.merge_remote_vault(&file, &|_| None),
+        Err(Error::PremiumRequired)
+    );
+    add_vault(&mut s, "Work").unwrap();
+    premium::require_totp(1).unwrap();
+
+    premium::set_sync_paused(false);
+    s.merge_remote_vault(&file, &|_| None).unwrap();
+}
+
+#[test]
+fn resuming_sync_does_not_replace_premium() {
+    let _g = gate();
+    lapsed(None);
+    premium::set_sync_paused(false);
+    assert!(!premium::sync_is_allowed());
 }

@@ -34,10 +34,11 @@ pub enum StorageError {
     PremiumRequired,
 }
 
-/// [`StorageError::PremiumRequired`] unless the Premium gate allows cloud writes.
+/// [`StorageError::PremiumRequired`] unless the Premium gate allows cloud writes (also while
+/// sync is paused).
 #[cfg(feature = "gdrive")]
 pub(crate) fn require_premium() -> Result<(), StorageError> {
-    if crate::premium::is_active() {
+    if crate::premium::sync_is_allowed() {
         Ok(())
     } else {
         Err(StorageError::PremiumRequired)
