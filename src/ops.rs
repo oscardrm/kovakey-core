@@ -530,6 +530,17 @@ pub trait VaultStore {
     /// Tombstone a passkey and scrub its key.
     fn delete_passkey(&mut self, ctx: &WriteCtx<'_>, id: &str) -> Result<()>;
 
+    /// Premium expiry entries, at most one per store.
+    fn premium_records(&self) -> Result<Vec<crate::models::PremiumRecord>>;
+    /// Write this store's entry. Writes nothing if the term is unchanged; otherwise the new
+    /// entry is stamped later than the one it replaces, even if this device's clock is behind.
+    fn put_premium_record(
+        &mut self,
+        ctx: &WriteCtx<'_>,
+        store: crate::models::PremiumStore,
+        term: crate::models::PremiumTerm,
+    ) -> Result<()>;
+
     /// Live identity keys for shared member vaults, oldest first. **Core-internal**: carries the
     /// private keys; never expose it through FFI/wasm (see [`crate::session::Session`]).
     fn live_identity_keys(&self) -> Result<Vec<crate::models::IdentityKeyRecord>>;

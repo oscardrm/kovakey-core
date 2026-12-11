@@ -37,6 +37,9 @@ pub enum Error {
     /// wrap and reopen the vault from the newer file.
     #[error("vault was re-keyed")]
     Rekeyed,
+    /// The operation needs Premium (see [`crate::premium`]).
+    #[error("premium required")]
+    PremiumRequired,
 }
 
 /// Crate result alias.

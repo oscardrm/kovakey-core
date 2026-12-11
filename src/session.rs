@@ -13,7 +13,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::{Error, Result};
 use crate::keys::{DeviceEnrollment, DeviceKey, VaultHeader, VaultKeys};
 use crate::member_keys::{self, IdentityKey, MemberPublicKey};
+use crate::models::{PremiumRecord, PremiumStore, PremiumTerm, Snapshot};
 use crate::ops::{non_empty, VaultStore, WriteCtx};
+use crate::premium::Entitlement;
 use crate::recovery::RecoveryKey;
 use crate::search::{
     filter_items, group_by_category, matches_global, split_terms, ItemFilter, SearchGroup,
@@ -111,6 +113,7 @@ impl<S: VaultStore> Session<S> {
         device_id: &str,
         make_store: impl FnOnce(&VaultKeys) -> Result<S>,
     ) -> Result<Self> {
+        crate::premium::require_active()?;
         let (header, keys) = VaultHeader::create_member()?;
         Self::new(device_id, header, keys, false, make_store)
     }
@@ -141,6 +144,7 @@ impl<S: VaultStore> Session<S> {
         shared: &Session<S2>,
         member: &MemberPublicKey,
     ) -> Result<Vec<u8>> {
+        crate::premium::require_active()?;
         let sender = self.sender_identity()?;
         let st = shared.state.as_ref().ok_or(Error::Locked)?;
         member_keys::wrap_data_key(&shared.header, &st.keys, &sender, member)
@@ -559,7 +563,10 @@ impl<S: VaultStore> Session<S> {
 
     /// Current TOTP code of a `totp` field. The field holds a Base32 secret or an `otpauth://`
     /// URI; the secret itself never leaves the session.
+    /// [`Error::PremiumRequired`] once the Premium gate and its grace period have lapsed; the
+    /// secret stays readable through the field itself.
     pub fn totp_code(&self, item_id: &str, field_id: &str, unix_secs: u64) -> Result<TotpCode> {
+        crate::premium::require_totp(unix_secs)?;
         let value = self.store()?.reveal_field(item_id, field_id)?;
         let value = value.trim();
         let (totp, _) = Totp::parse_input(value)?;
@@ -625,6 +632,7 @@ impl<S: VaultStore> Session<S> {
         file: &[u8],
         side_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Result<()> {
+        crate::premium::require_active()?;
         self.check_same_vault(file)?;
         let member = self.header.is_member();
         let st = self.state.as_mut().ok_or(Error::Locked)?;
@@ -632,8 +640,60 @@ impl<S: VaultStore> Session<S> {
         if member {
             // Identity keys belong to personal vaults only; never keep one sent into a shared vault.
             remote.identity_keys.clear();
+            remote.premium_records.clear();
         }
         st.store.merge_remote(&remote)
+    }
+
+    /// The Premium expiry entries recorded in this personal vault. On a member (shared) vault
+    /// this is [`Error::InvalidInput`]: only the user's own vault counts (ADR 0048 point 2b).
+    /// A shared vault opened with its own password looks like any other vault here, so hosts
+    /// must call this and the other record methods **only on the user's personal session**.
+    pub fn premium_records(&self) -> Result<Vec<PremiumRecord>> {
+        if self.header.is_member() {
+            return Err(Error::InvalidInput);
+        }
+        self.store()?.premium_records()
+    }
+
+    /// Paid apps: record what `store` says in this personal vault, so it syncs to the apps
+    /// without a store. Call it at launch and when the entitlement changes; an unchanged term
+    /// writes nothing. For a refund with no other purchase left, pass the refund date.
+    pub fn set_premium_record(
+        &mut self,
+        now_ms: i64,
+        store: PremiumStore,
+        term: PremiumTerm,
+    ) -> Result<()> {
+        if self.header.is_member() {
+            return Err(Error::InvalidInput);
+        }
+        self.write(now_ms, |st, ctx| st.put_premium_record(ctx, store, term))
+    }
+
+    /// Apps without a store: what this personal vault's records say at `now_ms`, to hand to
+    /// [`crate::premium::set_gate`].
+    pub fn record_entitlement(&self, now_ms: i64) -> Result<Entitlement> {
+        Ok(Entitlement::from_records(&self.premium_records()?, now_ms))
+    }
+
+    /// Merge **only** the Premium entries of a downloaded file of this personal vault. Allowed
+    /// while the gate is not active: it is how a paused app learns about a renewal.
+    pub fn merge_premium_records(
+        &mut self,
+        file: &[u8],
+        side_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) -> Result<()> {
+        if self.header.is_member() {
+            return Err(Error::InvalidInput);
+        }
+        self.check_same_vault(file)?;
+        let st = self.state.as_mut().ok_or(Error::Locked)?;
+        let mut remote = vault_file::open_vault(file, &st.keys, side_blob)?;
+        st.store.merge_remote(&Snapshot {
+            premium_records: std::mem::take(&mut remote.premium_records),
+            ..Default::default()
+        })
     }
 
     /// Same vault, and for a member vault the same key epoch: a newer epoch is
@@ -689,7 +749,10 @@ impl<S: VaultStore> Session<S> {
                 )
             }
         };
-        let snapshot = vault_file::open_vault(file, &keys, side_blob)?;
+        let mut snapshot = vault_file::open_vault(file, &keys, side_blob)?;
+        if header.is_member() {
+            snapshot.premium_records.clear();
+        }
         let mut session = Self::new(device_id, header, keys, via_recovery, make_store)?;
         // Merging into the fresh, empty store adopts the snapshot (and validates its references).
         session

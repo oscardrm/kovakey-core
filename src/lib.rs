@@ -25,6 +25,7 @@ pub mod models;
 pub mod notes;
 pub mod ops;
 pub mod passkey;
+pub mod premium;
 pub mod presets;
 pub mod recovery;
 pub mod rich_notes;

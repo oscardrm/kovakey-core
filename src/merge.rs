@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::models::{
     Attachment, Category, CategoryField, IdentityKeyRecord, Item, ItemField, ItemTag, NoteBlock,
-    NoteImage, Passkey, Snapshot, Tag, VaultMeta, DEFAULT_VAULT_ID,
+    NoteImage, Passkey, PremiumRecord, Snapshot, Tag, VaultMeta, DEFAULT_VAULT_ID,
 };
 
 /// A record that participates in LWW merge.
@@ -144,6 +144,7 @@ pub fn merge(local: &Snapshot, remote: &Snapshot) -> Snapshot {
         attachments: merge_records(&local.attachments, &remote.attachments),
         passkeys: merge_records(&local.passkeys, &remote.passkeys),
         identity_keys: merge_records(&local.identity_keys, &remote.identity_keys),
+        premium_records: merge_records(&local.premium_records, &remote.premium_records),
     };
     heal_vaults(&mut merged);
     merged
@@ -165,7 +166,8 @@ pub fn max_future_skew(s: &Snapshot, now_ms: i64) -> i64 {
         .chain(s.note_blocks.iter().map(|r| r.updated_at))
         .chain(s.attachments.iter().map(|r| r.updated_at))
         .chain(s.passkeys.iter().map(|r| r.updated_at))
-        .chain(s.identity_keys.iter().map(|r| r.updated_at));
+        .chain(s.identity_keys.iter().map(|r| r.updated_at))
+        .chain(s.premium_records.iter().map(|r| r.updated_at));
     times.map(|t| t - now_ms).max().unwrap_or(0).max(0)
 }
 
@@ -196,6 +198,18 @@ versioned_by_id!(
     Passkey,
     IdentityKeyRecord
 );
+
+impl Versioned for PremiumRecord {
+    fn key(&self) -> String {
+        self.store.as_str().to_string()
+    }
+    fn updated_at(&self) -> i64 {
+        self.updated_at
+    }
+    fn updated_by(&self) -> &str {
+        &self.updated_by
+    }
+}
 
 impl Versioned for ItemTag {
     fn key(&self) -> String {

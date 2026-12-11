@@ -29,6 +29,19 @@ pub enum StorageError {
     /// A caller-supplied name or id is not acceptable.
     #[error("invalid input")]
     InvalidInput,
+    /// Writing to the cloud needs Premium (see [`crate::premium`]).
+    #[error("premium required")]
+    PremiumRequired,
+}
+
+/// [`StorageError::PremiumRequired`] unless the Premium gate allows cloud writes.
+#[cfg(feature = "gdrive")]
+pub(crate) fn require_premium() -> Result<(), StorageError> {
+    if crate::premium::is_active() {
+        Ok(())
+    } else {
+        Err(StorageError::PremiumRequired)
+    }
 }
 
 /// Opaque version identifier of a remote file; changes on every write.

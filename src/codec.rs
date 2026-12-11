@@ -7,7 +7,10 @@ use crate::models::Snapshot;
 use crate::side_blob::{is_external, sha256_hex};
 
 /// Newest snapshot payload format version this build can read and write.
-pub const SNAPSHOT_FORMAT_VERSION: u8 = 8;
+pub const SNAPSHOT_FORMAT_VERSION: u8 = 9;
+
+/// Version written when the snapshot has post-quantum identity keys but no Premium record.
+const PQ_IDENTITY_KEYS_FORMAT_VERSION: u8 = 8;
 
 /// Version written when the snapshot has identity keys but none of them post-quantum (ADR 0040).
 /// v8 has the same wire shape; it only allows post-quantum identity keys (ADR 0053), so builds
@@ -46,7 +49,7 @@ pub struct ExternalBlob<'a> {
 /// Resolver for externalized image bytes: `(sha256_hex, size) -> bytes`.
 pub type ImageResolver<'a> = dyn FnMut(&str, u64) -> Result<Zeroizing<Vec<u8>>> + 'a;
 
-/// Serialize `snapshot` at v8 if it has post-quantum identity keys, v7 if it has identity keys, v6 if it has passkeys, v5 if it has attachments, else v4 (v2 = the frozen v1 payload followed by
+/// Serialize `snapshot` at v9 if it has a Premium record (ADR 0048; appended after the v8 parts), else v8 if it has post-quantum identity keys, v7 if it has identity keys, v6 if it has passkeys, v5 if it has attachments, else v4 (v2 = the frozen v1 payload followed by
 /// the category extension: preset keys and category field templates; v3 appends the Trash
 /// extension: the trash time of each trashed item; v4 appends the Vaults extension: each item's
 /// vault and the tombstone time of deleted vaults; v5 appends attachments; v6 appends passkeys; v7 appends identity keys; v8 allows post-quantum identity keys in the
@@ -57,12 +60,14 @@ pub type ImageResolver<'a> = dyn FnMut(&str, u64) -> Result<Zeroizing<Vec<u8>>> 
 /// a mismatch is [`Error::InvalidInput`]. Images above the side-blob threshold are replaced by a
 /// reference and returned in [`EncodedSnapshot::external`].
 pub fn encode_snapshot(snapshot: &Snapshot) -> Result<EncodedSnapshot<'_>> {
-    let version = if snapshot
+    let version = if !snapshot.premium_records.is_empty() {
+        SNAPSHOT_FORMAT_VERSION
+    } else if snapshot
         .identity_keys
         .iter()
         .any(|k| k.public_key.len() != crate::member_keys::MEMBER_KEY_LEN)
     {
-        SNAPSHOT_FORMAT_VERSION
+        PQ_IDENTITY_KEYS_FORMAT_VERSION
     } else if !snapshot.identity_keys.is_empty() {
         IDENTITY_KEYS_FORMAT_VERSION
     } else if !snapshot.passkeys.is_empty() {
@@ -106,6 +111,9 @@ fn encode_at(snapshot: &Snapshot, version: u8) -> Result<EncodedSnapshot<'_>> {
     if version >= 7 {
         parts.push(ser(&v7::Ext::from_snapshot(snapshot, version >= 8)?)?);
     }
+    if version >= 9 {
+        parts.push(ser(&v9::Ext::from_snapshot(snapshot))?);
+    }
     let mut payload = Zeroizing::new(Vec::with_capacity(parts.iter().map(|p| p.len()).sum()));
     for part in &parts {
         payload.extend_from_slice(part);
@@ -129,7 +137,7 @@ pub fn decode_snapshot(
 ) -> Result<Snapshot> {
     match version {
         1 => v1::decode(bytes, resolve),
-        2..=8 => {
+        2..=9 => {
             let (mut snap, rest) = v1::decode_prefix(bytes, resolve)?;
             let (ext, rest) =
                 postcard::take_from_bytes::<v2::Ext>(rest).map_err(|_| Error::Corrupted)?;
@@ -174,6 +182,14 @@ pub fn decode_snapshot(
             } else {
                 rest
             };
+            let rest = if version >= 9 {
+                let (premium, rest) =
+                    postcard::take_from_bytes::<v9::Ext>(rest).map_err(|_| Error::Corrupted)?;
+                premium.apply(&mut snap);
+                rest
+            } else {
+                rest
+            };
             if !rest.is_empty() {
                 return Err(Error::Corrupted);
             }
@@ -189,7 +205,7 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
     match version {
         1 => v1::external_refs(bytes),
         2..=4 => v1::external_refs_prefix(bytes),
-        5..=8 => {
+        5..=9 => {
             let (mut refs, rest) = v1::external_refs_split(bytes)?;
             let (_, rest) =
                 postcard::take_from_bytes::<v2::Ext>(rest).map_err(|_| Error::Corrupted)?;
@@ -215,6 +231,13 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
             } else {
                 rest
             };
+            let rest = if version >= 9 {
+                postcard::take_from_bytes::<v9::Ext>(rest)
+                    .map_err(|_| Error::Corrupted)?
+                    .1
+            } else {
+                rest
+            };
             if !rest.is_empty() {
                 return Err(Error::Corrupted);
             }
@@ -227,7 +250,7 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
 
 /// Whether this build can decode `version`.
 pub fn is_supported_version(version: u8) -> bool {
-    matches!(version, 1..=8)
+    matches!(version, 1..=9)
 }
 
 /// Wire format v1. **Frozen**: postcard is not self-describing, so any change to these types
@@ -1196,6 +1219,77 @@ mod v7 {
     }
 }
 
+/// Wire format v9 extension (appended after v8): the Premium expiry entries (ADR 0048).
+mod v9 {
+    use serde::{Deserialize, Serialize};
+
+    use crate::models::{PremiumRecord, PremiumStore, PremiumTerm, Snapshot};
+
+    #[derive(Serialize, Deserialize)]
+    enum StoreW {
+        Apple,
+        Google,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    enum TermW {
+        Until(i64),
+        Lifetime,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct RecordW {
+        store: StoreW,
+        term: TermW,
+        updated_at: i64,
+        updated_by: String,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Ext {
+        records: Vec<RecordW>,
+    }
+
+    impl Ext {
+        pub fn from_snapshot(s: &Snapshot) -> Self {
+            Self {
+                records: s
+                    .premium_records
+                    .iter()
+                    .map(|r| RecordW {
+                        store: match r.store {
+                            PremiumStore::Apple => StoreW::Apple,
+                            PremiumStore::Google => StoreW::Google,
+                        },
+                        term: match r.term {
+                            PremiumTerm::Until(t) => TermW::Until(t),
+                            PremiumTerm::Lifetime => TermW::Lifetime,
+                        },
+                        updated_at: r.updated_at,
+                        updated_by: r.updated_by.clone(),
+                    })
+                    .collect(),
+            }
+        }
+
+        pub fn apply(self, snap: &mut Snapshot) {
+            snap.premium_records
+                .extend(self.records.into_iter().map(|w| PremiumRecord {
+                    store: match w.store {
+                        StoreW::Apple => PremiumStore::Apple,
+                        StoreW::Google => PremiumStore::Google,
+                    },
+                    term: match w.term {
+                        TermW::Until(t) => PremiumTerm::Until(t),
+                        TermW::Lifetime => PremiumTerm::Lifetime,
+                    },
+                    updated_at: w.updated_at,
+                    updated_by: w.updated_by,
+                }));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod fixtures {
     use std::collections::BTreeSet;
@@ -1380,6 +1474,7 @@ pub(crate) mod fixtures {
             attachments: Vec::new(),
             passkeys: Vec::new(),
             identity_keys: Vec::new(),
+            premium_records: Vec::new(),
         }
     }
 }
@@ -1579,7 +1674,7 @@ mod tests {
     fn unknown_versions_are_rejected_before_parsing() {
         let snap = sample(false);
         let enc = encode_snapshot(&snap).unwrap();
-        for v in [0u8, 9, 255] {
+        for v in [0u8, 10, 255] {
             let r = decode_snapshot(v, &enc.payload, &mut no_resolver());
             assert_eq!(r.err(), Some(Error::UnsupportedVersion), "v{v}");
         }
@@ -2142,6 +2237,43 @@ mod tests {
         only.identity_keys.push(pq_identity("pq-1", None));
         assert_eq!(encode_snapshot(&only).unwrap().version, 8);
         assert_eq!(round_trip(&only), only);
+    }
+
+    // ---- v9: Premium expiry record (ADR 0048) ----
+
+    #[test]
+    fn premium_records_bump_to_v9_and_round_trip_with_pinned_bytes() {
+        use crate::models::{PremiumRecord, PremiumStore, PremiumTerm};
+
+        let mut s = identity_sample(false);
+        let without = encode_snapshot(&s).unwrap().payload.to_vec();
+        s.premium_records = vec![
+            PremiumRecord {
+                store: PremiumStore::Apple,
+                term: PremiumTerm::Until(64),
+                updated_at: 2,
+                updated_by: "a".into(),
+            },
+            PremiumRecord {
+                store: PremiumStore::Google,
+                term: PremiumTerm::Lifetime,
+                updated_at: 3,
+                updated_by: "b".into(),
+            },
+        ];
+        let enc = encode_snapshot(&s).unwrap();
+        assert_eq!(enc.version, 9);
+        assert_eq!(round_trip(&s), s);
+        // v9 is the v7/v8 payload plus: count, then (store, term, written-at, writer) per entry.
+        let (head, tail) = enc.payload.split_at(without.len());
+        assert_eq!(head, without);
+        assert_eq!(tail, [2, 0, 0, 128, 1, 4, 1, b'a', 1, 1, 6, 1, b'b']);
+        assert_eq!(
+            external_image_refs(9, &enc.payload).unwrap(),
+            external_image_refs(7, &without).unwrap()
+        );
+        // A build that predates the record refuses the payload rather than dropping it.
+        assert!(decode_snapshot(8, &enc.payload, &mut attach_resolver).is_err());
     }
 
     #[test]

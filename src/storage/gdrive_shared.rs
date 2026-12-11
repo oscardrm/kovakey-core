@@ -14,7 +14,7 @@ use super::gdrive::{
     escape_q, multipart, pct, validate_id, validate_name, DriveFile, GoogleDriveProvider,
     TokenProvider, API, FILE_FIELDS, UPLOAD, VAULT_FILE_MIME,
 };
-use super::provider::{RemoteFile, StorageError, WriteCondition};
+use super::provider::{require_premium, RemoteFile, StorageError, WriteCondition};
 use super::transport::{HttpRequest, HttpTransport, Method};
 
 /// Name of the folder that holds shared vaults in the owner's Drive.
@@ -115,6 +115,7 @@ impl<T: HttpTransport, P: TokenProvider> GoogleDriveProvider<T, P> {
         name: &str,
         data: &[u8],
     ) -> Result<(SharedVaultRef, RemoteFile), StorageError> {
+        require_premium()?;
         validate_name(name)?;
         let folder_id = self.find_or_create_shared_folder().await?;
         let meta = serde_json::to_vec(&CreateMeta {
@@ -152,6 +153,7 @@ impl<T: HttpTransport, P: TokenProvider> GoogleDriveProvider<T, P> {
     /// `emailMessage` is sent: Google's own email names the file and the app, and extra text only adds spam
     /// risk. The vault password is never part of a share.
     pub async fn share_shared_vault(&self, file_id: &str, email: &str) -> Result<(), StorageError> {
+        require_premium()?;
         validate_id(file_id)?;
         validate_email(email)?;
         let body = serde_json::to_vec(&Permission {
@@ -345,6 +347,7 @@ impl<T: HttpTransport, P: TokenProvider> GoogleDriveProvider<T, P> {
         data: &[u8],
         condition: WriteCondition,
     ) -> Result<RemoteFile, StorageError> {
+        require_premium()?;
         validate_id(file_id)?;
         match condition {
             WriteCondition::MustNotExist => return Err(StorageError::InvalidInput),

@@ -22,7 +22,7 @@ use super::{db_err, Database};
 use crate::error::{Error, Result};
 use crate::models::{
     BlockKind, Category, CategoryField, HistoryEntry, IdentityKeyRecord, ItemType, NoteBlock,
-    Snapshot, Tag, VaultMeta, DEFAULT_VAULT_ID,
+    PremiumRecord, PremiumStore, PremiumTerm, Snapshot, Tag, VaultMeta, DEFAULT_VAULT_ID,
 };
 use crate::notes::detect_language;
 use crate::ops::{
@@ -846,7 +846,11 @@ impl Database {
         check_vault_color(color)?;
         let badge = badge.map(clean_vault_badge).transpose()?.flatten();
         let tx = self.begin(ctx)?;
-        if live_vaults(&tx)?.len() >= MAX_VAULTS || vault_name_taken(&tx, &name, None)? {
+        let count = live_vaults(&tx)?.len();
+        if count > 0 {
+            crate::premium::require_active()?;
+        }
+        if count >= MAX_VAULTS || vault_name_taken(&tx, &name, None)? {
             return Err(Error::InvalidInput);
         }
         let v = VaultMeta {
@@ -1522,6 +1526,52 @@ impl Database {
 }
 
 impl Database {
+    /// Premium expiry entries, at most one per store.
+    pub fn premium_records(&self) -> Result<Vec<PremiumRecord>> {
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "SELECT store,lifetime,expires_at,updated_at,updated_by
+                 FROM premium_records ORDER BY store",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], super::snapshot::premium_row)
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    /// See [`crate::ops::VaultStore::put_premium_record`].
+    pub fn put_premium_record(
+        &mut self,
+        ctx: &WriteCtx<'_>,
+        store: PremiumStore,
+        term: PremiumTerm,
+    ) -> Result<()> {
+        let old = self
+            .premium_records()?
+            .into_iter()
+            .find(|r| r.store == store);
+        if old.as_ref().is_some_and(|r| r.term == term) {
+            return Ok(());
+        }
+        let updated_at = old.map_or(ctx.now_ms, |r| {
+            ctx.now_ms.max(r.updated_at.saturating_add(1))
+        });
+        let (lifetime, expires_at) = match term {
+            PremiumTerm::Lifetime => (true, None),
+            PremiumTerm::Until(t) => (false, Some(t)),
+        };
+        let tx = self.begin(ctx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO premium_records(store,lifetime,expires_at,updated_at,updated_by)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![store.as_str(), lifetime, expires_at, updated_at, ctx.device_id],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
     /// Live identity keys, oldest first (core-internal: includes the private keys).
     pub fn live_identity_keys(&self) -> Result<Vec<IdentityKeyRecord>> {
         let mut stmt = self
@@ -1890,6 +1940,8 @@ impl VaultStore for Database {
         fn passkeys_for_rp(&Self, rp_id: &str) -> Result<Vec<PasskeyInfo>>;
         fn passkey_secret(&Self, id: &str) -> Result<(PasskeyInfo, Zeroizing<Vec<u8>>)>;
         fn delete_passkey(&mut Self, ctx: &WriteCtx<'_>, id: &str) -> Result<()>;
+        fn premium_records(&Self) -> Result<Vec<PremiumRecord>>;
+        fn put_premium_record(&mut Self, ctx: &WriteCtx<'_>, store: PremiumStore, term: PremiumTerm) -> Result<()>;
         fn live_identity_keys(&Self) -> Result<Vec<IdentityKeyRecord>>;
         fn live_identity_public_keys(&Self) -> Result<Vec<Vec<u8>>>;
         fn add_identity_key(&mut Self, ctx: &WriteCtx<'_>, private_key: &[u8], public_key: &[u8]) -> Result<String>;

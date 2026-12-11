@@ -19,7 +19,8 @@ use crate::error::{Error, Result};
 use crate::merge::merge;
 use crate::models::{
     Attachment, BlockKind, Category, CategoryField, HistoryEntry, IdentityKeyRecord, Item,
-    ItemField, ItemTag, ItemType, NoteBlock, NoteImage, Passkey, Snapshot, Tag, VaultMeta,
+    ItemField, ItemTag, ItemType, NoteBlock, NoteImage, Passkey, PremiumRecord, PremiumStore,
+    PremiumTerm, Snapshot, Tag, VaultMeta,
 };
 
 fn corrupt(idx: usize, e: Error) -> rusqlite::Error {
@@ -286,6 +287,11 @@ fn read_all(conn: &Connection) -> Result<Snapshot> {
             })
         },
     )?;
+    let premium_records = query(
+        conn,
+        "SELECT store,lifetime,expires_at,updated_at,updated_by FROM premium_records ORDER BY store",
+        premium_row,
+    )?;
     Ok(Snapshot {
         vault_meta,
         categories,
@@ -299,6 +305,23 @@ fn read_all(conn: &Connection) -> Result<Snapshot> {
         attachments,
         passkeys,
         identity_keys,
+        premium_records,
+    })
+}
+
+/// A `premium_records` row selected as `store,lifetime,expires_at,updated_at,updated_by`.
+pub(super) fn premium_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PremiumRecord> {
+    let store: String = r.get(0)?;
+    let term = if r.get::<_, i64>(1)? != 0 {
+        PremiumTerm::Lifetime
+    } else {
+        PremiumTerm::Until(r.get(2)?)
+    };
+    Ok(PremiumRecord {
+        store: PremiumStore::parse(&store).map_err(|e| corrupt(0, e))?,
+        term,
+        updated_at: r.get(3)?,
+        updated_by: r.get(4)?,
     })
 }
 
@@ -545,6 +568,21 @@ fn write_all(conn: &Connection, snap: &Snapshot) -> Result<()> {
                 k.updated_by,
                 k.deleted_at
             ],
+        )
+        .map_err(db_err)?;
+    }
+    for p in &snap.premium_records {
+        let (lifetime, expires_at) = match p.term {
+            PremiumTerm::Lifetime => (true, None),
+            PremiumTerm::Until(t) => (false, Some(t)),
+        };
+        conn.execute(
+            "INSERT INTO premium_records(store,lifetime,expires_at,updated_at,updated_by)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(store) DO UPDATE SET lifetime=excluded.lifetime,expires_at=excluded.expires_at,
+               updated_at=excluded.updated_at,updated_by=excluded.updated_by
+             WHERE (excluded.updated_at,excluded.updated_by) >= (premium_records.updated_at,premium_records.updated_by)",
+            params![p.store.as_str(), lifetime, expires_at, p.updated_at, p.updated_by],
         )
         .map_err(db_err)?;
     }

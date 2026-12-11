@@ -8,7 +8,9 @@ use std::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::provider::{CloudStorageProvider, RemoteFile, Revision, StorageError, WriteCondition};
+use super::provider::{
+    require_premium, CloudStorageProvider, RemoteFile, Revision, StorageError, WriteCondition,
+};
 use super::transport::{HttpRequest, HttpResponse, HttpTransport, Method};
 
 pub(super) const API: &str = "https://www.googleapis.com/drive/v3";
@@ -151,6 +153,7 @@ impl<T: HttpTransport, P: TokenProvider> CloudStorageProvider for GoogleDrivePro
         data: &[u8],
         condition: WriteCondition,
     ) -> Result<RemoteFile, StorageError> {
+        require_premium()?;
         validate_name(filename)?;
         let existing = self.find_by_name(filename).await?;
         let resp = match (condition, existing) {

@@ -799,7 +799,11 @@ impl VaultStore for MemStore {
         check_vault_color(color)?;
         let badge = badge.map(clean_vault_badge).transpose()?.flatten();
         self.tx(ctx, |s| {
-            if live_vaults(s).len() >= MAX_VAULTS || vault_name_taken(s, &name, None) {
+            let count = live_vaults(s).len();
+            if count > 0 {
+                crate::premium::require_active()?;
+            }
+            if count >= MAX_VAULTS || vault_name_taken(s, &name, None) {
                 return Err(Error::InvalidInput);
             }
             let v = VaultMeta {
@@ -1441,6 +1445,39 @@ impl VaultStore for MemStore {
             a.deleted_at = Some(t);
             a.updated_at = t;
             a.updated_by = ctx.device_id.to_string();
+            Ok(())
+        })
+    }
+
+    fn premium_records(&self) -> Result<Vec<crate::models::PremiumRecord>> {
+        let mut out = self.snap.premium_records.clone();
+        out.sort();
+        Ok(out)
+    }
+
+    fn put_premium_record(
+        &mut self,
+        ctx: &WriteCtx<'_>,
+        store: crate::models::PremiumStore,
+        term: crate::models::PremiumTerm,
+    ) -> Result<()> {
+        self.tx(ctx, |s| {
+            let old = s.premium_records.iter().position(|r| r.store == store);
+            let mut updated_at = ctx.now_ms;
+            if let Some(i) = old {
+                let r = s.premium_records.get(i).ok_or(Error::NotFound)?;
+                if r.term == term {
+                    return Ok(());
+                }
+                updated_at = updated_at.max(r.updated_at.saturating_add(1));
+                s.premium_records.remove(i);
+            }
+            s.premium_records.push(crate::models::PremiumRecord {
+                store,
+                term,
+                updated_at,
+                updated_by: ctx.device_id.to_string(),
+            });
             Ok(())
         })
     }

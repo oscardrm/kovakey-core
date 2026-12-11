@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/006_attachments.sql"),
     include_str!("migrations/007_passkeys.sql"),
     include_str!("migrations/008_identity_keys.sql"),
+    include_str!("migrations/009_premium_records.sql"),
 ];
 
 /// Latest schema version known to this build.
@@ -188,6 +189,19 @@ mod tests {
             assert_eq!(snap.item_fields.len(), 1);
             assert_eq!(snap.item_tags.len(), 1);
             assert!(snap.identity_keys.is_empty());
+            assert!(snap.premium_records.is_empty());
+            // The new table is usable after migrating.
+            let mut db = db;
+            db.put_premium_record(
+                &WriteCtx {
+                    now_ms: 10,
+                    device_id: "d1",
+                },
+                crate::models::PremiumStore::Apple,
+                crate::models::PremiumTerm::Lifetime,
+            )
+            .unwrap();
+            assert_eq!(db.premium_records().unwrap().len(), 1);
             // Pre-vault data lands in the fixed default vault, which exists after migrating.
             assert_eq!(snap.items[0].vault_id, "default");
             assert!(snap
@@ -241,6 +255,29 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert!(stored[0].private_key.is_empty());
         assert_eq!(stored[0].deleted_at, Some(2));
+    }
+
+    #[test]
+    fn merging_premium_records_keeps_the_newest_write_per_store() {
+        use crate::models::{PremiumRecord, PremiumStore, PremiumTerm, Snapshot};
+        let mut db = Database::open_in_memory(&key(1)).unwrap();
+        let entry = |term, updated_at| Snapshot {
+            premium_records: vec![PremiumRecord {
+                store: PremiumStore::Apple,
+                term,
+                updated_at,
+                updated_by: "a".into(),
+            }],
+            ..Default::default()
+        };
+        db.merge_remote(&entry(PremiumTerm::Lifetime, 1)).unwrap();
+        db.merge_remote(&entry(PremiumTerm::Until(40), 2)).unwrap();
+        // An older copy arriving later changes nothing.
+        db.merge_remote(&entry(PremiumTerm::Lifetime, 1)).unwrap();
+        assert_eq!(
+            db.load_snapshot().unwrap().premium_records,
+            entry(PremiumTerm::Until(40), 2).premium_records
+        );
     }
 
     #[test]

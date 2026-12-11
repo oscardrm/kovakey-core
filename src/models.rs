@@ -707,6 +707,57 @@ pub struct VaultMeta {
     pub deleted_at: Option<i64>,
 }
 
+/// Which app store a [`PremiumRecord`] comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PremiumStore {
+    /// Apple App Store.
+    Apple,
+    /// Google Play.
+    Google,
+}
+
+impl PremiumStore {
+    /// Stable string form (database).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Apple => "apple",
+            Self::Google => "google",
+        }
+    }
+
+    /// Inverse of [`PremiumStore::as_str`].
+    pub fn parse(s: &str) -> crate::error::Result<Self> {
+        match s {
+            "apple" => Ok(Self::Apple),
+            "google" => Ok(Self::Google),
+            _ => Err(crate::error::Error::Corrupted),
+        }
+    }
+}
+
+/// How long a purchase lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PremiumTerm {
+    /// Expires (or expired, or was refunded) at this time, Unix ms UTC.
+    Until(i64),
+    /// Never expires.
+    Lifetime,
+}
+
+/// The Premium expiry a paid app records in the personal vault (ADR 0048 point 2b): one entry
+/// per store, the most recently written one wins.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PremiumRecord {
+    /// Store this entry speaks for.
+    pub store: PremiumStore,
+    /// Until when.
+    pub term: PremiumTerm,
+    /// When it was written, Unix ms UTC.
+    pub updated_at: i64,
+    /// Device id of the writer.
+    pub updated_by: String,
+}
+
 /// Everything that is merged between two copies of one vault.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -734,4 +785,6 @@ pub struct Snapshot {
     pub passkeys: Vec<Passkey>,
     /// Identity keys for shared member vaults.
     pub identity_keys: Vec<IdentityKeyRecord>,
+    /// Premium expiry entries, at most one per store. Meaningful in personal vaults only.
+    pub premium_records: Vec<PremiumRecord>,
 }
