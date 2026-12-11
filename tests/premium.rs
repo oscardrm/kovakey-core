@@ -315,3 +315,92 @@ mod drive {
         );
     }
 }
+
+#[test]
+fn a_lapsed_owner_can_still_merge_while_removing_someone() {
+    let _g = gate();
+    let mut owner = session();
+    let key = owner.member_public_key(1).unwrap();
+    let mut shared = Session::create_member("dev-a", store).unwrap();
+    shared
+        .write(1, |st, ctx| st.ensure_default_vault(ctx))
+        .unwrap();
+    let wrap = owner.wrap_member_vault(&shared, &key).unwrap();
+    let first = shared.export_vault().unwrap();
+    // Another member adds something the owner's session has not merged.
+    let mut member = owner
+        .open_member_vault(
+            &first.file,
+            &key.key_id(),
+            &wrap,
+            std::slice::from_ref(&key),
+            0,
+            "dev-b",
+            &|_| None,
+            store,
+        )
+        .unwrap();
+    add_vault(&mut member, "From a member").unwrap();
+    let newer = member.export_vault().unwrap().file;
+
+    lapsed(Some(1_000));
+    assert_eq!(
+        shared.merge_remote_vault(&newer, &|_| None),
+        Err(Error::PremiumRequired)
+    );
+    let rekeyed = owner
+        .merge_and_rekey_member_vault(&mut shared, &newer, &|_| None, std::slice::from_ref(&key))
+        .unwrap();
+    assert!(shared.store().is_err(), "the old session is locked");
+
+    let reopened = owner
+        .open_member_vault(
+            &rekeyed.sealed.file,
+            &key.key_id(),
+            &rekeyed.wraps[0],
+            std::slice::from_ref(&key),
+            0,
+            "dev-a",
+            &|_| None,
+            store,
+        )
+        .unwrap();
+    assert_eq!(reopened.store().unwrap().list_vaults().unwrap().len(), 2);
+}
+
+#[test]
+fn merge_and_rekey_is_not_a_way_around_the_gate() {
+    let _g = gate();
+    let mut owner = session();
+    let key = owner.member_public_key(1).unwrap();
+    let mut personal = open_copy(&owner.export_vault().unwrap().file);
+    let file = personal.export_vault().unwrap().file;
+    let mut shared = Session::create_member("dev-a", store).unwrap();
+    let shared_file = shared.export_vault().unwrap().file;
+
+    lapsed(None);
+    // A password vault is refused before anything is merged.
+    assert_eq!(
+        owner
+            .merge_and_rekey_member_vault(
+                &mut personal,
+                &file,
+                &|_| None,
+                std::slice::from_ref(&key)
+            )
+            .err(),
+        Some(Error::InvalidInput)
+    );
+    // A re-key for nobody is refused.
+    assert_eq!(
+        owner
+            .merge_and_rekey_member_vault(&mut shared, &shared_file, &|_| None, &[])
+            .err(),
+        Some(Error::InvalidInput)
+    );
+    // A re-key that fails leaves no unlocked session behind.
+    assert!(owner
+        .merge_and_rekey_member_vault(&mut shared, &file, &|_| None, std::slice::from_ref(&key))
+        .is_err());
+    assert!(shared.store().is_err());
+}

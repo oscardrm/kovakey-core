@@ -171,6 +171,28 @@ impl<S: VaultStore> Session<S> {
         Ok(rekeyed)
     }
 
+    /// [`Session::rekey_member_vault`] for when the stored `file` moved since `shared` last
+    /// merged it: merges it first, so nothing a member uploaded is lost. Allowed while the
+    /// Premium gate is not active, because removing someone's access always is. Member vaults
+    /// only. Once the merge is attempted `shared` is **locked**, even if it or the re-key
+    /// fails, so this is not a way to keep syncing.
+    pub fn merge_and_rekey_member_vault<S2: VaultStore>(
+        &self,
+        shared: &mut Session<S2>,
+        file: &[u8],
+        side_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
+        members: &[MemberPublicKey],
+    ) -> Result<member_keys::Rekeyed> {
+        if self.header.is_member() || !shared.header.is_member() || members.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        let result = shared
+            .merge_file(file, side_blob)
+            .and_then(|()| self.rekey_member_vault(shared, members));
+        shared.lock();
+        result
+    }
+
     /// This account's public key for shared member vaults. The identity key is created on first
     /// use and stored inside this (personal, password) vault, so it syncs to the person's other
     /// devices and the Recovery Key restores it. The private key never leaves the core. On a
@@ -633,6 +655,14 @@ impl<S: VaultStore> Session<S> {
         side_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Result<()> {
         crate::premium::require_active()?;
+        self.merge_file(file, side_blob)
+    }
+
+    fn merge_file(
+        &mut self,
+        file: &[u8],
+        side_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) -> Result<()> {
         self.check_same_vault(file)?;
         let member = self.header.is_member();
         let st = self.state.as_mut().ok_or(Error::Locked)?;
