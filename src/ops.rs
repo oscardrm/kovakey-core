@@ -310,6 +310,8 @@ pub struct ItemSummary {
     pub tags: Vec<String>,
     /// When the item was moved to the Trash (`None` for items outside the Trash).
     pub trashed_at: Option<i64>,
+    /// Over the free-tier quota (ADR 0054): readable, but not autofilled, copied or edited.
+    pub restricted: bool,
 }
 
 /// Field as shown by [`Database::get_item`]: secret values are withheld.

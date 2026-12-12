@@ -395,6 +395,7 @@ mod tests {
             updated_at: 1,
             tags: Vec::new(),
             trashed_at: trashed.then_some(5),
+            restricted: false,
         }
     }
 

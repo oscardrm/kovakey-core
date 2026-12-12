@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/007_passkeys.sql"),
     include_str!("migrations/008_identity_keys.sql"),
     include_str!("migrations/009_premium_records.sql"),
+    include_str!("migrations/010_queue.sql"),
 ];
 
 /// Latest schema version known to this build.
@@ -186,6 +187,8 @@ mod tests {
             // The migrated database round-trips through a snapshot.
             let snap = db.load_snapshot().unwrap();
             assert_eq!(snap.items.len(), 1);
+            // Existing items queue at their creation time (ADR 0054).
+            assert_eq!(snap.items[0].queued_at, snap.items[0].created_at);
             assert_eq!(snap.item_fields.len(), 1);
             assert_eq!(snap.item_tags.len(), 1);
             assert!(snap.identity_keys.is_empty());

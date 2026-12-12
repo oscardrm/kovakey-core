@@ -262,6 +262,7 @@ mod tests {
             updated_by: dev.into(),
             deleted_at: del,
             trashed_at: None,
+            queued_at: 0,
             use_count: 0,
             last_used_at: None,
             history: BTreeSet::new(),

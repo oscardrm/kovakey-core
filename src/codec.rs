@@ -7,7 +7,15 @@ use crate::models::Snapshot;
 use crate::side_blob::{is_external, sha256_hex};
 
 /// Newest snapshot payload format version this build can read and write.
-pub const SNAPSHOT_FORMAT_VERSION: u8 = 9;
+pub const SNAPSHOT_FORMAT_VERSION: u8 = 10;
+
+/// Version written when an item has a queue position other than its creation time, that is, it
+/// was restored from the Trash (ADR 0054). Vaults where that never happened stay on a lower
+/// version and stay readable by older builds.
+const QUEUE_FORMAT_VERSION: u8 = 10;
+
+/// Version written when the snapshot has a Premium record but no restored item.
+const PREMIUM_FORMAT_VERSION: u8 = 9;
 
 /// Version written when the snapshot has post-quantum identity keys but no Premium record.
 const PQ_IDENTITY_KEYS_FORMAT_VERSION: u8 = 8;
@@ -60,8 +68,10 @@ pub type ImageResolver<'a> = dyn FnMut(&str, u64) -> Result<Zeroizing<Vec<u8>>> 
 /// a mismatch is [`Error::InvalidInput`]. Images above the side-blob threshold are replaced by a
 /// reference and returned in [`EncodedSnapshot::external`].
 pub fn encode_snapshot(snapshot: &Snapshot) -> Result<EncodedSnapshot<'_>> {
-    let version = if !snapshot.premium_records.is_empty() {
-        SNAPSHOT_FORMAT_VERSION
+    let version = if snapshot.items.iter().any(|i| i.queued_at != i.created_at) {
+        QUEUE_FORMAT_VERSION
+    } else if !snapshot.premium_records.is_empty() {
+        PREMIUM_FORMAT_VERSION
     } else if snapshot
         .identity_keys
         .iter()
@@ -114,6 +124,9 @@ fn encode_at(snapshot: &Snapshot, version: u8) -> Result<EncodedSnapshot<'_>> {
     if version >= 9 {
         parts.push(ser(&v9::Ext::from_snapshot(snapshot))?);
     }
+    if version >= 10 {
+        parts.push(ser(&v10::Ext::from_snapshot(snapshot))?);
+    }
     let mut payload = Zeroizing::new(Vec::with_capacity(parts.iter().map(|p| p.len()).sum()));
     for part in &parts {
         payload.extend_from_slice(part);
@@ -137,7 +150,7 @@ pub fn decode_snapshot(
 ) -> Result<Snapshot> {
     match version {
         1 => v1::decode(bytes, resolve),
-        2..=9 => {
+        2..=10 => {
             let (mut snap, rest) = v1::decode_prefix(bytes, resolve)?;
             let (ext, rest) =
                 postcard::take_from_bytes::<v2::Ext>(rest).map_err(|_| Error::Corrupted)?;
@@ -190,6 +203,14 @@ pub fn decode_snapshot(
             } else {
                 rest
             };
+            let rest = if version >= 10 {
+                let (queue, rest) =
+                    postcard::take_from_bytes::<v10::Ext>(rest).map_err(|_| Error::Corrupted)?;
+                queue.apply(&mut snap)?;
+                rest
+            } else {
+                rest
+            };
             if !rest.is_empty() {
                 return Err(Error::Corrupted);
             }
@@ -205,7 +226,7 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
     match version {
         1 => v1::external_refs(bytes),
         2..=4 => v1::external_refs_prefix(bytes),
-        5..=9 => {
+        5..=10 => {
             let (mut refs, rest) = v1::external_refs_split(bytes)?;
             let (_, rest) =
                 postcard::take_from_bytes::<v2::Ext>(rest).map_err(|_| Error::Corrupted)?;
@@ -238,6 +259,13 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
             } else {
                 rest
             };
+            let rest = if version >= 10 {
+                postcard::take_from_bytes::<v10::Ext>(rest)
+                    .map_err(|_| Error::Corrupted)?
+                    .1
+            } else {
+                rest
+            };
             if !rest.is_empty() {
                 return Err(Error::Corrupted);
             }
@@ -250,7 +278,7 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
 
 /// Whether this build can decode `version`.
 pub fn is_supported_version(version: u8) -> bool {
-    matches!(version, 1..=9)
+    matches!(version, 1..=10)
 }
 
 /// Wire format v1. **Frozen**: postcard is not self-describing, so any change to these types
@@ -626,6 +654,7 @@ mod v1 {
                     updated_by: take(&mut i.updated_by),
                     deleted_at: i.deleted_at,
                     trashed_at: None,
+                    queued_at: i.created_at,
                     use_count: i.use_count,
                     last_used_at: i.last_used_at,
                     history,
@@ -1219,6 +1248,65 @@ mod v7 {
     }
 }
 
+/// Wire format v10 (ADR 0054): the queue position of the items that differ from their creation
+/// time, that is, the ones restored from the Trash (a new item always gets `queued_at` ==
+/// `created_at`, even in a burst). Every other item queues at `created_at`.
+mod v10 {
+    use serde::{Deserialize, Serialize};
+
+    use crate::error::{Error, Result};
+    use crate::models::Snapshot;
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(super) struct QueuedW {
+        pub(super) item_id: String,
+        pub(super) queued_at: i64,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Ext {
+        pub(super) queued: Vec<QueuedW>,
+    }
+
+    impl Ext {
+        pub fn from_snapshot(s: &Snapshot) -> Self {
+            Self {
+                queued: s
+                    .items
+                    .iter()
+                    .filter(|i| i.queued_at != i.created_at)
+                    .map(|i| QueuedW {
+                        item_id: i.id.clone(),
+                        queued_at: i.queued_at,
+                    })
+                    .collect(),
+            }
+        }
+
+        pub fn apply(self, snap: &mut Snapshot) -> Result<()> {
+            let index: std::collections::HashMap<String, usize> = snap
+                .items
+                .iter()
+                .enumerate()
+                .map(|(n, i)| (i.id.clone(), n))
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            for q in self.queued {
+                // An unknown item or a repeated entry means the payload is damaged.
+                if !seen.insert(q.item_id.clone()) {
+                    return Err(Error::Corrupted);
+                }
+                let item = index
+                    .get(&q.item_id)
+                    .and_then(|n| snap.items.get_mut(*n))
+                    .ok_or(Error::Corrupted)?;
+                item.queued_at = q.queued_at;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Wire format v9 extension (appended after v8): the Premium expiry entries (ADR 0048).
 mod v9 {
     use serde::{Deserialize, Serialize};
@@ -1412,6 +1500,7 @@ pub(crate) mod fixtures {
                     updated_by: "dev-a".into(),
                     deleted_at: None,
                     trashed_at: None,
+                    queued_at: 1_700_000_000_000,
                     use_count: 3,
                     last_used_at: Some(1_700_000_006_000),
                     history: BTreeSet::from([
@@ -1433,6 +1522,7 @@ pub(crate) mod fixtures {
                     updated_by: "dev-b".into(),
                     deleted_at: Some(1_700_000_007_000),
                     trashed_at: None,
+                    queued_at: 1_700_000_000_000,
                     use_count: 0,
                     last_used_at: None,
                     history: BTreeSet::new(),
@@ -1674,10 +1764,42 @@ mod tests {
     fn unknown_versions_are_rejected_before_parsing() {
         let snap = sample(false);
         let enc = encode_snapshot(&snap).unwrap();
-        for v in [0u8, 10, 255] {
+        for v in [0u8, 11, 255] {
             let r = decode_snapshot(v, &enc.payload, &mut no_resolver());
             assert_eq!(r.err(), Some(Error::UnsupportedVersion), "v{v}");
         }
+    }
+
+    #[test]
+    fn restored_items_bump_to_v10_and_round_trip_their_queue_position() {
+        let mut snap = sample(false);
+        assert!(snap.items.iter().all(|i| i.queued_at == i.created_at));
+        assert!(encode_snapshot(&snap).unwrap().version < 10);
+        snap.items[0].queued_at = snap.items[0].created_at + 5;
+        let enc = encode_snapshot(&snap).unwrap();
+        assert_eq!(enc.version, 10);
+        let back = decode_snapshot(10, &enc.payload, &mut no_resolver()).unwrap();
+        assert_eq!(back.items[0].queued_at, snap.items[0].created_at + 5);
+        assert_eq!(back.items[1].queued_at, snap.items[1].created_at);
+    }
+
+    #[test]
+    fn v10_rejects_a_queue_entry_for_an_unknown_item() {
+        let mut snap = sample(false);
+        snap.items[0].queued_at += 1;
+        let ext = super::v10::Ext::from_snapshot(&snap);
+        snap.items.clear();
+        assert_eq!(ext.apply(&mut snap).err(), Some(Error::Corrupted));
+    }
+
+    #[test]
+    fn v10_rejects_a_repeated_queue_entry() {
+        let mut snap = sample(false);
+        snap.items[0].queued_at += 1;
+        let mut ext = super::v10::Ext::from_snapshot(&snap);
+        let first = ext.queued[0].clone();
+        ext.queued.push(first);
+        assert_eq!(ext.apply(&mut snap).err(), Some(Error::Corrupted));
     }
 
     #[test]

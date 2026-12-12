@@ -79,7 +79,7 @@ fn is_app_link(url: &str, package: &str) -> bool {
 }
 
 fn is_live_login(s: &ItemSummary) -> bool {
-    s.item_type == ItemType::Credential && s.trashed_at.is_none()
+    s.item_type == ItemType::Credential && s.trashed_at.is_none() && !s.restricted
 }
 
 fn linked_to_app(detail: &ItemDetail, package: &str) -> bool {

@@ -491,7 +491,24 @@ fn apply_auto_tags(s: &mut Snapshot, ctx: &WriteCtx<'_>, item_id: &str) -> Resul
     Ok(())
 }
 
+fn restricted_in(s: &Snapshot) -> std::collections::HashSet<String> {
+    crate::quota::restricted_ids(
+        s.items
+            .iter()
+            .filter(|i| i.deleted_at.is_none() && i.trashed_at.is_none())
+            .map(|i| (i.id.as_str(), i.queued_at)),
+    )
+}
+
 fn summarize(s: &Snapshot, i: &Item) -> ItemSummary {
+    summarize_with(s, i, &restricted_in(s))
+}
+
+fn summarize_with(
+    s: &Snapshot,
+    i: &Item,
+    restricted: &std::collections::HashSet<String>,
+) -> ItemSummary {
     let mut tags: Vec<(&str, &str)> = s
         .item_tags
         .iter()
@@ -522,6 +539,7 @@ fn summarize(s: &Snapshot, i: &Item) -> ItemSummary {
         updated_at: i.updated_at,
         tags: tags.into_iter().map(|(n, _)| n.to_string()).collect(),
         trashed_at: i.trashed_at,
+        restricted: restricted.contains(&i.id),
     }
 }
 
@@ -602,6 +620,15 @@ impl VaultStore for MemStore {
             }
             let vault_id = resolve_vault(s, new.vault_id.as_deref())?;
             let id = new_id(ctx)?;
+            // Strictly after every other item, so a burst (an import) keeps its order.
+            let queued_at = ctx.now_ms.max(
+                s.items
+                    .iter()
+                    .map(|i| i.queued_at)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            );
             s.items.push(Item {
                 id: id.clone(),
                 vault_id,
@@ -611,11 +638,12 @@ impl VaultStore for MemStore {
                 url: new.url.clone(),
                 color: new.color.clone(),
                 favorite: new.favorite,
-                created_at: ctx.now_ms,
-                updated_at: ctx.now_ms,
+                created_at: queued_at,
+                updated_at: queued_at,
                 updated_by: ctx.device_id.to_string(),
                 deleted_at: None,
                 trashed_at: None,
+                queued_at,
                 use_count: 0,
                 last_used_at: None,
                 history: BTreeSet::new(),
@@ -633,6 +661,7 @@ impl VaultStore for MemStore {
         }
         self.tx(ctx, |s| {
             let cur = active_item(s, id)?.clone();
+            crate::quota::require_active_item(restricted_in(s).contains(id))?;
             if let Some(Some(c)) = &upd.category_id {
                 require_live_category(s, c)?;
             }
@@ -762,10 +791,18 @@ impl VaultStore for MemStore {
 
     fn restore_item(&mut self, ctx: &WriteCtx<'_>, id: &str) -> Result<()> {
         self.tx(ctx, |s| {
+            let end = s
+                .items
+                .iter()
+                .map(|i| i.queued_at)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
             let it = live_item(s, id)?;
             if it.trashed_at.is_some() {
                 it.trashed_at = None;
                 it.updated_at = bump(it.updated_at, ctx.now_ms);
+                it.queued_at = it.updated_at.max(end);
                 it.updated_by = ctx.device_id.to_string();
             }
             Ok(())
@@ -773,12 +810,13 @@ impl VaultStore for MemStore {
     }
 
     fn list_trashed_items(&self) -> Result<Vec<ItemSummary>> {
+        let restricted = restricted_in(&self.snap);
         let mut out: Vec<ItemSummary> = self
             .snap
             .items
             .iter()
             .filter(|i| i.deleted_at.is_none() && i.trashed_at.is_some())
-            .map(|i| summarize(&self.snap, i))
+            .map(|i| summarize_with(&self.snap, i, &restricted))
             .collect();
         out.sort_by(|a, b| (b.trashed_at, &a.id).cmp(&(a.trashed_at, &b.id)));
         Ok(out)
@@ -936,12 +974,13 @@ impl VaultStore for MemStore {
     }
 
     fn list_items(&self) -> Result<Vec<ItemSummary>> {
+        let restricted = restricted_in(&self.snap);
         let mut out: Vec<ItemSummary> = self
             .snap
             .items
             .iter()
             .filter(|i| i.deleted_at.is_none() && i.trashed_at.is_none())
-            .map(|i| summarize(&self.snap, i))
+            .map(|i| summarize_with(&self.snap, i, &restricted))
             .collect();
         // Same order as the SQL backend: `COLLATE NOCASE` folds ASCII only.
         out.sort_by(|a, b| {
@@ -1104,6 +1143,7 @@ impl VaultStore for MemStore {
     fn add_tag(&mut self, ctx: &WriteCtx<'_>, item_id: &str, tag_id: &str) -> Result<()> {
         self.tx(ctx, |s| {
             live_item(s, item_id)?;
+            crate::quota::require_active_item(restricted_in(s).contains(item_id))?;
             if !s
                 .tags
                 .iter()
@@ -1137,6 +1177,7 @@ impl VaultStore for MemStore {
 
     fn remove_tag(&mut self, ctx: &WriteCtx<'_>, item_id: &str, tag_id: &str) -> Result<()> {
         self.tx(ctx, |s| {
+            crate::quota::require_active_item(restricted_in(s).contains(item_id))?;
             let l = s
                 .item_tags
                 .iter_mut()
