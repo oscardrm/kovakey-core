@@ -34,11 +34,22 @@ pub enum StorageError {
     PremiumRequired,
 }
 
-/// [`StorageError::PremiumRequired`] unless the Premium gate allows cloud writes (also while
-/// sync is paused).
+/// [`StorageError::PremiumRequired`] while sync is paused. Writing the personal vault is free
+/// (ADR 0054).
 #[cfg(feature = "gdrive")]
-pub(crate) fn require_premium() -> Result<(), StorageError> {
+pub(crate) fn require_sync() -> Result<(), StorageError> {
     if crate::premium::sync_is_allowed() {
+        Ok(())
+    } else {
+        Err(StorageError::PremiumRequired)
+    }
+}
+
+/// [`StorageError::PremiumRequired`] unless shared-vault cloud writes are allowed (Premium, and
+/// sync not paused).
+#[cfg(feature = "gdrive")]
+pub(crate) fn require_shared() -> Result<(), StorageError> {
+    if crate::premium::shared_vaults_allowed() {
         Ok(())
     } else {
         Err(StorageError::PremiumRequired)

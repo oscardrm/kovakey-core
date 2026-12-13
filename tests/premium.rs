@@ -88,10 +88,8 @@ fn sync_and_shared_vaults_need_an_active_entitlement() {
     let file = s.export_vault().unwrap().file;
 
     lapsed(Some(1_000));
-    assert_eq!(
-        s.merge_remote_vault(&file, &|_| None),
-        Err(Error::PremiumRequired)
-    );
+    // Syncing the personal vault is free (ADR 0054).
+    s.merge_remote_vault(&file, &|_| None).unwrap();
     assert_eq!(
         Session::create_member("dev-a", store).err(),
         Some(Error::PremiumRequired)
@@ -107,7 +105,6 @@ fn sync_and_shared_vaults_need_an_active_entitlement() {
         active: true,
         expires_at: None,
     }));
-    s.merge_remote_vault(&file, &|_| None).unwrap();
     s.wrap_member_vault(&shared, &key).unwrap();
 }
 
@@ -202,6 +199,7 @@ fn a_paused_app_learns_a_renewal_from_the_records_alone() {
     add_vault(&mut phone, "Work").unwrap();
     premium::set_gate(Some(e));
     let renewed = phone.export_vault().unwrap().file;
+    premium::set_sync_paused(true);
     assert_eq!(
         desktop.merge_remote_vault(&renewed, &|_| None),
         Err(Error::PremiumRequired)
@@ -293,15 +291,18 @@ mod drive {
     }
 
     #[test]
-    fn cloud_writes_are_refused_before_any_request() {
+    fn shared_cloud_writes_are_refused_before_any_request() {
         let _g = gate();
         lapsed(None);
         let p = GoogleDriveProvider::new(NoNetwork, StaticToken::new());
         let refused = Some(StorageError::PremiumRequired);
+        // Uploading the personal vault is free (ADR 0054): only a paused sync refuses it.
+        vault_core::premium::set_sync_paused(true);
         assert_eq!(
             block_on(p.upload_snapshot("a.vault", b"x", WriteCondition::Any)).err(),
             refused
         );
+        vault_core::premium::set_sync_paused(false);
         assert_eq!(
             block_on(p.create_shared_vault("a.vault", b"x")).err(),
             refused
@@ -431,5 +432,7 @@ fn resuming_sync_does_not_replace_premium() {
     let _g = gate();
     lapsed(None);
     premium::set_sync_paused(false);
-    assert!(!premium::sync_is_allowed());
+    // Personal sync is free; shared vaults still need Premium.
+    assert!(premium::sync_is_allowed());
+    assert!(!premium::shared_vaults_allowed());
 }

@@ -113,7 +113,7 @@ impl<S: VaultStore> Session<S> {
         device_id: &str,
         make_store: impl FnOnce(&VaultKeys) -> Result<S>,
     ) -> Result<Self> {
-        crate::premium::require_sync()?;
+        crate::premium::require_shared()?;
         let (header, keys) = VaultHeader::create_member()?;
         Self::new(device_id, header, keys, false, make_store)
     }
@@ -144,7 +144,7 @@ impl<S: VaultStore> Session<S> {
         shared: &Session<S2>,
         member: &MemberPublicKey,
     ) -> Result<Vec<u8>> {
-        crate::premium::require_sync()?;
+        crate::premium::require_shared()?;
         let sender = self.sender_identity()?;
         let st = shared.state.as_ref().ok_or(Error::Locked)?;
         member_keys::wrap_data_key(&shared.header, &st.keys, &sender, member)
@@ -654,7 +654,12 @@ impl<S: VaultStore> Session<S> {
         file: &[u8],
         side_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Result<()> {
-        crate::premium::require_sync()?;
+        // The personal vault syncs for free (ADR 0054); a shared one needs Premium.
+        if self.header.is_member() {
+            crate::premium::require_shared()?;
+        } else {
+            crate::premium::require_sync()?;
+        }
         self.merge_file(file, side_blob)
     }
 

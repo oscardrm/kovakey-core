@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::provider::{
-    require_premium, CloudStorageProvider, RemoteFile, Revision, StorageError, WriteCondition,
+    require_sync, CloudStorageProvider, RemoteFile, Revision, StorageError, WriteCondition,
 };
 use super::transport::{HttpRequest, HttpResponse, HttpTransport, Method};
 
@@ -153,7 +153,7 @@ impl<T: HttpTransport, P: TokenProvider> CloudStorageProvider for GoogleDrivePro
         data: &[u8],
         condition: WriteCondition,
     ) -> Result<RemoteFile, StorageError> {
-        require_premium()?;
+        require_sync()?;
         validate_name(filename)?;
         let existing = self.find_by_name(filename).await?;
         let resp = match (condition, existing) {
