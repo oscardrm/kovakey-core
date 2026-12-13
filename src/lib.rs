@@ -34,6 +34,7 @@ pub mod search;
 pub mod session;
 pub mod shared_bundle;
 pub mod side_blob;
+pub mod site_icon;
 pub mod storage;
 pub mod strength;
 pub mod tagger;

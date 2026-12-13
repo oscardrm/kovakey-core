@@ -636,6 +636,35 @@ impl<S: VaultStore> Session<S> {
         Ok(st)
     }
 
+    /// File name for the cached icon of `domain` (ADR 0055); does not reveal the domain.
+    pub fn site_icon_cache_name(&self, domain: &str) -> Result<String> {
+        let st = self.state.as_ref().ok_or(Error::Locked)?;
+        crate::site_icon::cache_name(&st.keys, domain)
+    }
+
+    /// Validate a downloaded icon and encrypt it for this device's cache (ADR 0055). The result
+    /// is stored by the platform under its `name`; it is never part of the synced vault.
+    pub fn seal_site_icon(
+        &self,
+        domain: &str,
+        data: &[u8],
+        fetched_at: i64,
+    ) -> Result<crate::site_icon::SealedIcon> {
+        let st = self.state.as_ref().ok_or(Error::Locked)?;
+        crate::site_icon::seal_icon(&st.keys, self.header.vault_id(), domain, data, fetched_at)
+    }
+
+    /// Decrypt a cached icon (ADR 0055). A tampered or foreign file is [`Error::Decryption`] or
+    /// [`Error::Corrupted`]; the caller drops it and shows the fallback.
+    pub fn open_site_icon(
+        &self,
+        domain: &str,
+        sealed: &[u8],
+    ) -> Result<crate::site_icon::IconImage> {
+        let st = self.state.as_ref().ok_or(Error::Locked)?;
+        crate::site_icon::open_icon(&st.keys, self.header.vault_id(), domain, sealed)
+    }
+
     /// Side-blob storage names a downloaded `.vault` file needs. Fetch those, then call
     /// [`Session::merge_remote_vault`].
     pub fn required_side_blobs(&self, file: &[u8]) -> Result<Vec<String>> {
