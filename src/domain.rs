@@ -239,9 +239,80 @@ pub fn logins_for_page(items: Vec<ItemSummary>, page_url: &str) -> Vec<ItemSumma
         .collect()
 }
 
+/// Number of color slots a UI maps `SiteIcon::color_slot` onto.
+pub const SITE_ICON_SLOTS: u8 = 8;
+
+/// What every UI needs to draw the fallback icon of a login (ADR 0055): the registrable domain,
+/// its initial letter and a stable color slot in `0..SITE_ICON_SLOTS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteIcon {
+    pub domain: String,
+    pub initial: String,
+    pub color_slot: u8,
+}
+
+/// Fallback site icon for a login URL, or `None` when the URL has no usable host (empty, not
+/// http(s), IP address). Pure and offline: nothing is fetched.
+pub fn site_icon(url: Option<&str>) -> Option<SiteIcon> {
+    let host = host_of(url?)?;
+    let labels: Vec<&str> = host.split('.').collect();
+    if host.contains(':') || is_ipv4(&labels) {
+        return None;
+    }
+    let domain = registrable_domain(&host);
+    // First label of the registrable domain ("github.com" -> "G").
+    let initial = domain
+        .split('.')
+        .next()
+        .and_then(|l| l.chars().find(|c| c.is_ascii_alphanumeric()))?
+        .to_ascii_uppercase()
+        .to_string();
+    // FNV-1a: stable across platforms and releases, unlike `DefaultHasher`.
+    let hash = domain.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let color_slot = (hash % u64::from(SITE_ICON_SLOTS)) as u8;
+    Some(SiteIcon {
+        domain,
+        initial,
+        color_slot,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_icon_uses_the_registrable_domain_for_initial_and_color() {
+        let a = site_icon(Some("https://www.github.com/login")).unwrap();
+        let b = site_icon(Some("gist.github.com")).unwrap();
+        assert_eq!(a.domain, "github.com");
+        assert_eq!(a.initial, "G");
+        assert_eq!(a, b);
+        assert!(a.color_slot < SITE_ICON_SLOTS);
+        // Known-answer: the slot must never change between releases or platforms.
+        assert_eq!(a.color_slot, (fnv1a("github.com") % 8) as u8);
+    }
+
+    #[test]
+    fn site_icon_is_none_without_a_usable_host() {
+        for url in [
+            None,
+            Some(""),
+            Some("ftp://x.com"),
+            Some("http://192.168.1.1"),
+            Some("http://[::1]/"),
+        ] {
+            assert!(site_icon(url).is_none(), "{url:?}");
+        }
+    }
+
+    fn fnv1a(s: &str) -> u64 {
+        s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
 
     #[test]
     fn bundled_list_is_loaded_and_answers_known_cases() {
