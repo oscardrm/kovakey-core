@@ -404,6 +404,16 @@ pub fn purge_expired_trash<S: VaultStore>(
 pub trait VaultStore {
     /// Create an item with its fields and note blocks, then run the auto-tagger. Returns its id.
     fn create_item(&mut self, ctx: &WriteCtx<'_>, new: &NewItem) -> Result<String>;
+    /// [`VaultStore::create_item`] that also stores `history` (earlier passwords, oldest first) as
+    /// the password history of the item's first `password` field, with `new`'s values current.
+    /// Fails with `InvalidInput` if `history` is not empty and `new` has no password field. Used
+    /// by imports: it works for an item that is born restricted by the free quota (ADR 0054).
+    fn create_item_with_history(
+        &mut self,
+        ctx: &WriteCtx<'_>,
+        new: &NewItem,
+        history: &[String],
+    ) -> Result<String>;
     /// Update an item; writes nothing if no value changes.
     fn update_item(&mut self, ctx: &WriteCtx<'_>, id: &str, upd: &ItemUpdate) -> Result<()>;
     /// Permanently delete an item (live or trashed): tombstone it with its children and scrub

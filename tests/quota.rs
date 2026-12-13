@@ -192,7 +192,60 @@ macro_rules! both_backends {
     };
 }
 
+/// An item imported past the quota is restricted from birth: it must still keep its latest
+/// password as current and the earlier ones as history, and count as imported (not failed).
+fn import_with_history_past_the_quota_keeps_the_current_password<S: VaultStore>(mut s: S) {
+    use vault_core::import::{import_items, ImportItem};
+    use vault_core::models::ItemType;
+    use vault_core::ops::FieldInput;
+    fill(&mut s, FREE_ACTIVE_ITEMS);
+    let item = ImportItem {
+        item_type: ItemType::Credential,
+        preset_key: "credential".into(),
+        title: "imported-26".into(),
+        url: None,
+        favorite: false,
+        fields: vec![
+            FieldInput::new("username", "text", "user@example.test", false),
+            FieldInput::new("password", "password", "fake-new", true),
+        ],
+        note: String::new(),
+        tags: Vec::new(),
+        password_history: vec!["fake-old-1".into(), "fake-old-2".into()],
+    };
+    let r = import_items(&mut s, &common::ctx("dev-a", 2_000), &[item], false, None).unwrap();
+    assert_eq!((r.imported, r.failed), (1, 0));
+    let summary = s
+        .list_items()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.title == "imported-26")
+        .unwrap();
+    assert!(summary.restricted);
+    let detail = s.get_item(&summary.id).unwrap();
+    let pw = detail.fields.iter().find(|f| f.kind == "password").unwrap();
+    assert_eq!(&*s.reveal_field(&summary.id, &pw.id).unwrap(), "fake-new");
+    let mut hist: Vec<String> = s
+        .reveal_password_history(&summary.id)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.password.clone())
+        .collect();
+    hist.sort();
+    assert_eq!(hist, ["fake-old-1", "fake-old-2"]);
+    // Still not editable afterwards.
+    let upd = ItemUpdate {
+        title: Some("x".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.update_item(&common::ctx("dev-a", 3_000), &summary.id, &upd),
+        Err(Error::ItemRestricted)
+    ));
+}
+
 both_backends!(
+    import_with_history_past_the_quota_keeps_the_current_password(Some(false)),
     nothing_is_restricted_without_a_gate_or_with_premium(None),
     the_first_items_by_entry_stay_active(Some(false)),
     restricted_items_cannot_be_edited_but_can_be_trashed_and_deleted(Some(false)),
