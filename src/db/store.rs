@@ -662,6 +662,19 @@ impl Database {
 
     /// Create an item with its fields and note blocks, then run the auto-tagger. Returns its id.
     pub fn create_item(&mut self, ctx: &WriteCtx<'_>, new: &NewItem) -> Result<String> {
+        self.create_item_with_history(ctx, new, &[])
+    }
+
+    /// [`Database::create_item`] that also stores `history` (earlier passwords, oldest first) as
+    /// the password history of the item's first `password` field, in the same transaction. The
+    /// item keeps `new`'s values as current, so an import can restore an item that is born
+    /// restricted by the free quota (ADR 0054) without editing it afterwards.
+    pub fn create_item_with_history(
+        &mut self,
+        ctx: &WriteCtx<'_>,
+        new: &NewItem,
+        history: &[String],
+    ) -> Result<String> {
         non_empty(&new.title)?;
         if new.fields.iter().any(|f| f.id.is_some()) || new.blocks.iter().any(|b| b.id.is_some()) {
             return Err(Error::InvalidInput);
@@ -700,6 +713,20 @@ impl Database {
         .map_err(db_err)?;
         sync_fields(&tx, ctx, &id, &new.fields)?;
         sync_blocks(&tx, ctx, &id, &new.blocks)?;
+        if !history.is_empty() {
+            let field = live_fields(&tx, &id)?
+                .into_iter()
+                .find(|f| f.kind == "password")
+                .ok_or(Error::InvalidInput)?;
+            for password in history {
+                tx.execute(
+                    "INSERT INTO password_history(id,item_id,field_id,password,changed_at)
+                     VALUES(?1,?2,?3,?4,?5)",
+                    params![new_id(ctx)?, id, field.id, password, ctx.now_ms],
+                )
+                .map_err(db_err)?;
+            }
+        }
         apply_auto_tags(&tx, ctx, &id)?;
         tx.commit().map_err(db_err)?;
         Ok(id)
@@ -1935,6 +1962,7 @@ macro_rules! delegate {
 impl VaultStore for Database {
     delegate! {
         fn create_item(&mut Self, ctx: &WriteCtx<'_>, new: &NewItem) -> Result<String>;
+        fn create_item_with_history(&mut Self, ctx: &WriteCtx<'_>, new: &NewItem, history: &[String]) -> Result<String>;
         fn update_item(&mut Self, ctx: &WriteCtx<'_>, id: &str, upd: &ItemUpdate) -> Result<()>;
         fn delete_item(&mut Self, ctx: &WriteCtx<'_>, id: &str) -> Result<()>;
         fn trash_item(&mut Self, ctx: &WriteCtx<'_>, id: &str) -> Result<()>;

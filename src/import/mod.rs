@@ -14,7 +14,7 @@ use zeroize::Zeroize;
 
 use crate::error::Result;
 use crate::models::{BlockKind, ItemType};
-use crate::ops::{BlockInput, FieldInput, ItemUpdate, NewItem, VaultStore, WriteCtx};
+use crate::ops::{BlockInput, FieldInput, NewItem, VaultStore, WriteCtx};
 
 /// Largest input accepted (bytes). Bigger files are rejected before parsing.
 pub const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
@@ -209,57 +209,19 @@ fn write_item<S: VaultStore>(
         }];
     }
 
-    // Replay the password history: create with the oldest value, then update through the rest so
-    // the store records every earlier value as history (oldest first).
-    let pw_index = item.fields.iter().position(|f| f.kind == "password");
-    let mut chain: Vec<String> = Vec::new();
-    if let Some(i) = pw_index {
-        chain.extend(item.password_history.iter().cloned());
-        if let Some(f) = item.fields.get(i) {
-            chain.push(f.value.clone());
-        }
+    // Password history: the item is created with its current password and the earlier values are
+    // stored as history in the same transaction. Replaying them as updates would fail for an item
+    // born restricted by the free quota (ADR 0054) and lose the current password.
+    let mut history: Vec<String> = Vec::new();
+    if let Some(f) = item.fields.iter().find(|f| f.kind == "password") {
+        let mut chain: Vec<String> = item.password_history.clone();
+        chain.push(f.value.clone());
         chain.dedup();
-        if chain.len() > 1 {
-            if let (Some(first), Some(slot)) = (chain.first(), new.fields.get_mut(i)) {
-                slot.value = first.clone();
-            }
-        }
+        chain.pop();
+        history = chain;
     }
 
-    let id = store.create_item(ctx, &new)?;
-
-    if chain.len() > 1 {
-        let detail = store.get_item(&id)?;
-        let pw_field = detail.fields.iter().find(|f| f.kind == "password");
-        if let Some(pw_field) = pw_field {
-            for value in chain.iter().skip(1) {
-                let mut fields = Vec::with_capacity(detail.fields.len());
-                for f in &detail.fields {
-                    if f.id == pw_field.id {
-                        fields.push(
-                            FieldInput::new(&f.name, &f.kind, value, f.is_secret).with_id(&f.id),
-                        );
-                    } else {
-                        let current = match &f.value {
-                            Some(v) => v.clone(),
-                            None => store.reveal_field(&id, &f.id)?.to_string(),
-                        };
-                        fields.push(
-                            FieldInput::new(&f.name, &f.kind, &current, f.is_secret).with_id(&f.id),
-                        );
-                    }
-                }
-                store.update_item(
-                    ctx,
-                    &id,
-                    &ItemUpdate {
-                        fields: Some(fields),
-                        ..Default::default()
-                    },
-                )?;
-            }
-        }
-    }
+    let id = store.create_item_with_history(ctx, &new, &history)?;
 
     for name in &item.tags {
         let tag = match tags.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {

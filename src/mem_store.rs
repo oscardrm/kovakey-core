@@ -610,6 +610,15 @@ impl MemStore {
 
 impl VaultStore for MemStore {
     fn create_item(&mut self, ctx: &WriteCtx<'_>, new: &NewItem) -> Result<String> {
+        self.create_item_with_history(ctx, new, &[])
+    }
+
+    fn create_item_with_history(
+        &mut self,
+        ctx: &WriteCtx<'_>,
+        new: &NewItem,
+        history: &[String],
+    ) -> Result<String> {
         non_empty(&new.title)?;
         if new.fields.iter().any(|f| f.id.is_some()) || new.blocks.iter().any(|b| b.id.is_some()) {
             return Err(Error::InvalidInput);
@@ -650,6 +659,23 @@ impl VaultStore for MemStore {
             });
             sync_fields(s, ctx, &id, &new.fields)?;
             sync_blocks(s, ctx, &id, &new.blocks)?;
+            if !history.is_empty() {
+                let field_id = s
+                    .item_fields
+                    .iter()
+                    .find(|f| f.item_id == id && f.kind == "password" && f.deleted_at.is_none())
+                    .map(|f| f.id.clone())
+                    .ok_or(Error::InvalidInput)?;
+                for password in history {
+                    let entry = HistoryEntry {
+                        id: new_id(ctx)?,
+                        field_id: Some(field_id.clone()),
+                        password: password.clone(),
+                        changed_at: ctx.now_ms,
+                    };
+                    live_item(s, &id)?.history.insert(entry);
+                }
+            }
             apply_auto_tags(s, ctx, &id)?;
             Ok(id)
         })
