@@ -274,6 +274,15 @@ mod drive {
         }
     }
 
+    /// Always fails at the network: a call that passes the gate ends here, not in `PremiumRequired`.
+    struct Offline;
+
+    impl HttpTransport for Offline {
+        async fn send(&self, _: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(TransportError)
+        }
+    }
+
     struct Noop;
     impl Wake for Noop {
         fn wake(self: Arc<Self>) {}
@@ -315,6 +324,17 @@ mod drive {
             block_on(p.upload_shared_vault("id", b"x", WriteCondition::Any)).err(),
             refused
         );
+    }
+
+    #[test]
+    fn a_lapsed_premium_still_uploads_the_personal_vault() {
+        let _g = gate();
+        lapsed(Some(1_000));
+        let p = GoogleDriveProvider::new(Offline, StaticToken::new());
+        // The gate lets it through (sync is free, ADR 0054): it reaches the network and fails there.
+        let result = block_on(p.upload_snapshot("a.vault", b"x", WriteCondition::Any));
+        assert!(result.is_err());
+        assert_ne!(result.err(), Some(StorageError::PremiumRequired));
     }
 }
 
@@ -435,4 +455,32 @@ fn resuming_sync_does_not_replace_premium() {
     // Personal sync is free; shared vaults still need Premium.
     assert!(premium::sync_is_allowed());
     assert!(!premium::shared_vaults_allowed());
+}
+
+#[test]
+fn paused_sync_refuses_shared_vaults_even_with_premium_active() {
+    let _g = gate();
+    premium::set_gate(Some(Entitlement {
+        active: true,
+        expires_at: None,
+    }));
+    let mut s = session();
+    let shared = Session::create_member("dev-a", store).unwrap();
+    let key = s.member_public_key(1).unwrap();
+    s.wrap_member_vault(&shared, &key).unwrap();
+
+    premium::set_sync_paused(true);
+    assert!(premium::is_active());
+    assert!(!premium::shared_vaults_allowed());
+    assert_eq!(
+        Session::create_member("dev-a", store).err(),
+        Some(Error::PremiumRequired)
+    );
+    assert_eq!(
+        s.wrap_member_vault(&shared, &key).err(),
+        Some(Error::PremiumRequired)
+    );
+
+    premium::set_sync_paused(false);
+    s.wrap_member_vault(&shared, &key).unwrap();
 }
