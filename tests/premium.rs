@@ -88,10 +88,8 @@ fn sync_and_shared_vaults_need_an_active_entitlement() {
     let file = s.export_vault().unwrap().file;
 
     lapsed(Some(1_000));
-    assert_eq!(
-        s.merge_remote_vault(&file, &|_| None),
-        Err(Error::PremiumRequired)
-    );
+    // Syncing the personal vault is free (ADR 0054).
+    s.merge_remote_vault(&file, &|_| None).unwrap();
     assert_eq!(
         Session::create_member("dev-a", store).err(),
         Some(Error::PremiumRequired)
@@ -107,7 +105,6 @@ fn sync_and_shared_vaults_need_an_active_entitlement() {
         active: true,
         expires_at: None,
     }));
-    s.merge_remote_vault(&file, &|_| None).unwrap();
     s.wrap_member_vault(&shared, &key).unwrap();
 }
 
@@ -202,6 +199,7 @@ fn a_paused_app_learns_a_renewal_from_the_records_alone() {
     add_vault(&mut phone, "Work").unwrap();
     premium::set_gate(Some(e));
     let renewed = phone.export_vault().unwrap().file;
+    premium::set_sync_paused(true);
     assert_eq!(
         desktop.merge_remote_vault(&renewed, &|_| None),
         Err(Error::PremiumRequired)
@@ -276,6 +274,15 @@ mod drive {
         }
     }
 
+    /// Always fails at the network: a call that passes the gate ends here, not in `PremiumRequired`.
+    struct Offline;
+
+    impl HttpTransport for Offline {
+        async fn send(&self, _: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(TransportError)
+        }
+    }
+
     struct Noop;
     impl Wake for Noop {
         fn wake(self: Arc<Self>) {}
@@ -293,15 +300,18 @@ mod drive {
     }
 
     #[test]
-    fn cloud_writes_are_refused_before_any_request() {
+    fn shared_cloud_writes_are_refused_before_any_request() {
         let _g = gate();
         lapsed(None);
         let p = GoogleDriveProvider::new(NoNetwork, StaticToken::new());
         let refused = Some(StorageError::PremiumRequired);
+        // Uploading the personal vault is free (ADR 0054): only a paused sync refuses it.
+        vault_core::premium::set_sync_paused(true);
         assert_eq!(
             block_on(p.upload_snapshot("a.vault", b"x", WriteCondition::Any)).err(),
             refused
         );
+        vault_core::premium::set_sync_paused(false);
         assert_eq!(
             block_on(p.create_shared_vault("a.vault", b"x")).err(),
             refused
@@ -314,6 +324,17 @@ mod drive {
             block_on(p.upload_shared_vault("id", b"x", WriteCondition::Any)).err(),
             refused
         );
+    }
+
+    #[test]
+    fn a_lapsed_premium_still_uploads_the_personal_vault() {
+        let _g = gate();
+        lapsed(Some(1_000));
+        let p = GoogleDriveProvider::new(Offline, StaticToken::new());
+        // The gate lets it through (sync is free, ADR 0054): it reaches the network and fails there.
+        let result = block_on(p.upload_snapshot("a.vault", b"x", WriteCondition::Any));
+        assert!(result.is_err());
+        assert_ne!(result.err(), Some(StorageError::PremiumRequired));
     }
 }
 
@@ -431,5 +452,35 @@ fn resuming_sync_does_not_replace_premium() {
     let _g = gate();
     lapsed(None);
     premium::set_sync_paused(false);
-    assert!(!premium::sync_is_allowed());
+    // Personal sync is free; shared vaults still need Premium.
+    assert!(premium::sync_is_allowed());
+    assert!(!premium::shared_vaults_allowed());
+}
+
+#[test]
+fn paused_sync_refuses_shared_vaults_even_with_premium_active() {
+    let _g = gate();
+    premium::set_gate(Some(Entitlement {
+        active: true,
+        expires_at: None,
+    }));
+    let mut s = session();
+    let shared = Session::create_member("dev-a", store).unwrap();
+    let key = s.member_public_key(1).unwrap();
+    s.wrap_member_vault(&shared, &key).unwrap();
+
+    premium::set_sync_paused(true);
+    assert!(premium::is_active());
+    assert!(!premium::shared_vaults_allowed());
+    assert_eq!(
+        Session::create_member("dev-a", store).err(),
+        Some(Error::PremiumRequired)
+    );
+    assert_eq!(
+        s.wrap_member_vault(&shared, &key).err(),
+        Some(Error::PremiumRequired)
+    );
+
+    premium::set_sync_paused(false);
+    s.wrap_member_vault(&shared, &key).unwrap();
 }

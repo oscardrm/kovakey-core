@@ -6,14 +6,18 @@
 //! refused**, so builds that do not know about Premium keep working.
 //!
 //! Once set and not active, the core refuses with `PremiumRequired`:
-//! * merging a downloaded vault, and every upload or share through the Drive provider;
-//! * creating a member (shared) vault or granting someone access to it;
+//! * creating a member (shared) vault, granting someone access to it, and uploading it through
+//!   the Drive provider;
 //! * a second personal vault;
 //! * TOTP codes, but only after [`GRACE_MS`] past the expiry.
 //!
-//! A host can also **pause sync** ([`set_sync_paused`]) whatever the entitlement says: the first
-//! two points above are then refused the same way, while extra vaults and TOTP codes are not
-//! affected.
+//! Syncing the **personal** vault is free (ADR 0054): merging a downloaded vault and uploading it
+//! through the Drive provider are not gated by Premium. Without Premium the quota of
+//! [`crate::quota`] applies instead.
+//!
+//! A host can also **pause sync** ([`set_sync_paused`]) whatever the entitlement says: personal
+//! sync and shared-vault operations are then refused the same way, while extra vaults and TOTP
+//! codes are not affected.
 //!
 //! Everything local keeps working: opening, editing, reading TOTP secrets, export, and removing
 //! someone's access or deleting a cloud file.
@@ -96,13 +100,21 @@ pub fn set_sync_paused(paused: bool) {
     SYNC_PAUSED.store(paused, Ordering::SeqCst);
 }
 
-/// Whether sync and shared-vault operations are allowed: Premium is current and sync is not
-/// paused. Hosts doing their own cloud I/O (iCloud) check this before uploading.
+/// Whether syncing the personal vault is allowed: sync is not paused. Sync is **free** (ADR 0054),
+/// so Premium does not matter here. Hosts doing their own cloud I/O (iCloud) check this before
+/// uploading the personal vault.
 pub fn sync_is_allowed() -> bool {
-    !SYNC_PAUSED.load(Ordering::SeqCst) && is_active()
+    !SYNC_PAUSED.load(Ordering::SeqCst)
 }
 
-/// [`Error::PremiumRequired`] unless [`sync_is_allowed`].
+/// Whether shared-vault operations are allowed: Premium is current and sync is not paused.
+/// Hosts doing their own shared-vault cloud I/O (iCloud) check this before uploading.
+pub fn shared_vaults_allowed() -> bool {
+    sync_is_allowed() && is_active()
+}
+
+/// [`Error::PremiumRequired`] while sync is paused (the error is shared with the Premium gate so
+/// hosts keep one refusal path).
 pub(crate) fn require_sync() -> Result<()> {
     if sync_is_allowed() {
         Ok(())
@@ -111,7 +123,16 @@ pub(crate) fn require_sync() -> Result<()> {
     }
 }
 
-/// Whether the entitlement allows Premium features (sync also needs [`sync_is_allowed`]).
+/// [`Error::PremiumRequired`] unless [`shared_vaults_allowed`].
+pub(crate) fn require_shared() -> Result<()> {
+    if shared_vaults_allowed() {
+        Ok(())
+    } else {
+        Err(Error::PremiumRequired)
+    }
+}
+
+/// Whether the entitlement allows Premium features (shared vaults also need sync not paused).
 pub fn is_active() -> bool {
     gate().map_or(true, |e| e.active)
 }

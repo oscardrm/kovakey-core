@@ -157,6 +157,7 @@ mod tests {
             updated_at: 0,
             tags: vec![],
             trashed_at: None,
+            restricted: false,
         }
     }
 

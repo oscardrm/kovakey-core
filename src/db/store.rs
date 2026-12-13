@@ -546,7 +546,26 @@ fn create_tag_row(
     Ok(id)
 }
 
+/// Ids of the items over the free-tier quota (ADR 0054); empty unless it is enforced.
+fn restricted_set(conn: &Connection) -> Result<std::collections::HashSet<String>> {
+    if !crate::quota::is_enforced() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT id,queued_at FROM items WHERE deleted_at IS NULL AND trashed_at IS NULL")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .map_err(db_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+    Ok(crate::quota::restricted_ids(
+        rows.iter().map(|(id, q)| (id.as_str(), *q)),
+    ))
+}
+
 fn summaries(conn: &Connection, only: Option<&str>) -> Result<Vec<ItemSummary>> {
+    let restricted = restricted_set(conn)?;
     let mut tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
     {
         let mut stmt = conn
@@ -608,6 +627,7 @@ fn summaries(conn: &Connection, only: Option<&str>) -> Result<Vec<ItemSummary>> 
             vault_id,
         ) = row.map_err(db_err)?;
         out.push(ItemSummary {
+            restricted: restricted.contains(&id),
             vault_id,
             item_type: ItemType::parse(&ty)?,
             tags: tags.remove(&id).unwrap_or_default(),
@@ -652,9 +672,18 @@ impl Database {
         }
         let vault_id = resolve_vault(&tx, new.vault_id.as_deref())?;
         let id = new_id(ctx)?;
+        // Strictly after every other item, so a burst (an import) keeps its order. `created_at`
+        // moves with it: only a restore from the Trash makes the two differ (and needs format v10).
+        let queued_at: i64 = tx
+            .query_row(
+                "SELECT max(?1,min(coalesce(max(queued_at),0),9223372036854775806)+1) FROM items",
+                [ctx.now_ms],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
         tx.execute(
-            "INSERT INTO items(id,category_id,item_type,title,url,color,favorite,created_at,updated_at,updated_by,vault_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10)",
+            "INSERT INTO items(id,category_id,item_type,title,url,color,favorite,created_at,updated_at,updated_by,vault_id,queued_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?8)",
             params![
                 id,
                 new.category_id,
@@ -663,7 +692,7 @@ impl Database {
                 new.url,
                 new.color,
                 i64::from(new.favorite),
-                ctx.now_ms,
+                queued_at,
                 ctx.device_id,
                 vault_id
             ],
@@ -685,6 +714,7 @@ impl Database {
         let tx = self.begin(ctx)?;
         ensure_not_trashed(&tx, id)?;
         let cur = live_item(&tx, id)?;
+        crate::quota::require_active_item(restricted_set(&tx)?.contains(id))?;
         if let Some(Some(c)) = &upd.category_id {
             require_live_category(&tx, c)?;
         }
@@ -808,8 +838,11 @@ impl Database {
         if trashed_at(&tx, id)?.is_some() {
             let cur = live_item(&tx, id)?;
             let t = bump(cur.updated_at, ctx.now_ms);
+            // The end of the queue (ADR 0054): after every other item, whatever the clocks say.
             tx.execute(
-                "UPDATE items SET trashed_at=NULL,updated_at=?2,updated_by=?3 WHERE id=?1",
+                "UPDATE items SET trashed_at=NULL,updated_at=?2,updated_by=?3,
+                     queued_at=max(?2,(SELECT min(coalesce(max(queued_at),0),9223372036854775806)+1 FROM items))
+                 WHERE id=?1",
                 params![id, t, ctx.device_id],
             )
             .map_err(db_err)?;
@@ -1158,6 +1191,7 @@ impl Database {
     pub fn add_tag(&mut self, ctx: &WriteCtx<'_>, item_id: &str, tag_id: &str) -> Result<()> {
         let tx = self.begin(ctx)?;
         live_item(&tx, item_id)?;
+        crate::quota::require_active_item(restricted_set(&tx)?.contains(item_id))?;
         if read_tag(&tx, tag_id)?.deleted_at.is_some() {
             return Err(Error::NotFound);
         }
@@ -1187,6 +1221,7 @@ impl Database {
     /// Remove a tag from an item. For an auto tag this is a rejection the tagger will respect.
     pub fn remove_tag(&mut self, ctx: &WriteCtx<'_>, item_id: &str, tag_id: &str) -> Result<()> {
         let tx = self.begin(ctx)?;
+        crate::quota::require_active_item(restricted_set(&tx)?.contains(item_id))?;
         let prev: Option<i64> = tx
             .query_row(
                 "SELECT updated_at FROM item_tags WHERE item_id=?1 AND tag_id=?2 AND deleted_at IS NULL",

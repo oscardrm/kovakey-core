@@ -112,7 +112,7 @@ fn read_all(conn: &Connection) -> Result<Snapshot> {
     let mut items = query(
         conn,
         "SELECT id,category_id,item_type,title,url,color,favorite,use_count,last_used_at,
-                created_at,updated_at,updated_by,deleted_at,trashed_at,vault_id
+                created_at,updated_at,updated_by,deleted_at,trashed_at,vault_id,queued_at
          FROM items ORDER BY id",
         |r| {
             let ty: String = r.get(2)?;
@@ -132,6 +132,7 @@ fn read_all(conn: &Connection) -> Result<Snapshot> {
                 updated_by: r.get(11)?,
                 deleted_at: r.get(12)?,
                 trashed_at: r.get(13)?,
+                queued_at: r.get(15)?,
                 history: BTreeSet::new(),
             })
         },
@@ -418,8 +419,8 @@ fn write_all(conn: &Connection, snap: &Snapshot) -> Result<()> {
         // Usage counters are monotone: keep the max of stored and incoming values.
         conn.execute(
             "INSERT INTO items(id,category_id,item_type,title,url,color,favorite,use_count,last_used_at,
-                               created_at,updated_at,updated_by,deleted_at,trashed_at,vault_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                               created_at,updated_at,updated_by,deleted_at,trashed_at,vault_id,queued_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(id) DO UPDATE SET category_id=excluded.category_id,vault_id=excluded.vault_id,
                item_type=excluded.item_type,title=excluded.title,url=excluded.url,
                color=excluded.color,favorite=excluded.favorite,
@@ -429,7 +430,7 @@ fn write_all(conn: &Connection, snap: &Snapshot) -> Result<()> {
                                  ELSE max(items.last_used_at,excluded.last_used_at) END,
                created_at=excluded.created_at,updated_at=excluded.updated_at,
                updated_by=excluded.updated_by,deleted_at=excluded.deleted_at,
-               trashed_at=excluded.trashed_at
+               trashed_at=excluded.trashed_at,queued_at=excluded.queued_at
              WHERE (excluded.updated_at,excluded.updated_by) >= (items.updated_at,items.updated_by)",
             params![
                 i.id,
@@ -446,7 +447,8 @@ fn write_all(conn: &Connection, snap: &Snapshot) -> Result<()> {
                 i.updated_by,
                 i.deleted_at,
                 i.trashed_at,
-                i.vault_id
+                i.vault_id,
+                i.queued_at
             ],
         )
         .map_err(db_err)?;

@@ -125,6 +125,10 @@ pub struct Item {
     /// content, is hidden from lists/search/autofill and can be restored until it is purged
     /// (tombstoned). Travels with the item row, so it merges last-writer-wins like any edit.
     pub trashed_at: Option<i64>,
+    /// Place in the free-tier queue (ADR 0054), Unix ms UTC: `created_at` at creation, the
+    /// restore time when the item leaves the Trash (it goes to the end of the queue). Travels
+    /// with the item row, so it merges last-writer-wins like any edit.
+    pub queued_at: i64,
     // The three fields below are *absorbed* on merge (max / max / union) rather than chosen by
     // last-writer-wins. They must stay last: the derived `Ord` is the final merge tie-break and
     // must not depend on values that `absorb` rewrites.

@@ -27,6 +27,7 @@ pub mod ops;
 pub mod passkey;
 pub mod premium;
 pub mod presets;
+pub mod quota;
 pub mod recovery;
 pub mod rich_notes;
 pub mod search;

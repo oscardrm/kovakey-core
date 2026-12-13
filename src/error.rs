@@ -40,6 +40,10 @@ pub enum Error {
     /// The operation needs Premium (see [`crate::premium`]).
     #[error("premium required")]
     PremiumRequired,
+    /// The item is restricted by the free-tier quota (see [`crate::quota`]): it can be read,
+    /// exported and deleted, not edited.
+    #[error("item restricted")]
+    ItemRestricted,
 }
 
 /// Crate result alias.
