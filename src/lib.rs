@@ -30,6 +30,7 @@ pub mod presets;
 pub mod quota;
 pub mod recovery;
 pub mod rich_notes;
+pub mod score;
 pub mod search;
 pub mod session;
 pub mod shared_bundle;
