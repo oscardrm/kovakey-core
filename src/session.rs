@@ -73,6 +73,8 @@ pub struct Session<S: VaultStore> {
     header: VaultHeader,
     /// Unlocked with the Recovery Key: the user may set a new password without knowing the old.
     via_recovery: bool,
+    /// Holds a shared vault opened with its own password, which its header cannot tell apart.
+    shared: bool,
     state: Option<Unlocked<S>>,
 }
 
@@ -90,6 +92,7 @@ impl<S: VaultStore> Session<S> {
             device_id: device_id.to_string(),
             header,
             via_recovery,
+            shared: false,
             state: Some(Unlocked { keys, store }),
         })
     }
@@ -391,13 +394,30 @@ impl<S: VaultStore> Session<S> {
         self.state.as_ref().map(|u| &u.store).ok_or(Error::Locked)
     }
 
+    /// Mark this session as holding a shared vault, so it follows [`Session::is_read_only`].
+    /// Member vaults need no mark: their header says so.
+    pub fn mark_shared(&mut self) {
+        self.shared = true;
+    }
+
+    /// A shared vault is read-only while Premium is not current: everything can still be read,
+    /// searched and copied, but [`Session::write`] is refused.
+    pub fn is_read_only(&self) -> bool {
+        (self.shared || self.header.is_member()) && !crate::premium::is_active()
+    }
+
     /// Run a write against the store with a [`WriteCtx`] for `now_ms` and this device.
+    /// [`Error::PremiumRequired`] on a read-only session ([`Session::is_read_only`]).
     pub fn write<R>(
         &mut self,
         now_ms: i64,
         f: impl FnOnce(&mut S, &WriteCtx<'_>) -> Result<R>,
     ) -> Result<R> {
+        let read_only = self.is_read_only();
         let st = self.state.as_mut().ok_or(Error::Locked)?;
+        if read_only {
+            return Err(Error::PremiumRequired);
+        }
         let ctx = WriteCtx {
             now_ms,
             device_id: &self.device_id,

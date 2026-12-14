@@ -484,3 +484,31 @@ fn paused_sync_refuses_shared_vaults_even_with_premium_active() {
     premium::set_sync_paused(false);
     s.wrap_member_vault(&shared, &key).unwrap();
 }
+
+/// Regression: a shared vault could still be edited after Premium ended.
+#[test]
+fn a_shared_vault_is_read_only_without_premium() {
+    let _g = gate();
+    let mut shared = session();
+    shared.mark_shared();
+    let mut member = Session::create_member("dev-a", store).unwrap();
+    let mut personal = session();
+
+    lapsed(None);
+    for s in [&mut shared, &mut member] {
+        assert!(s.is_read_only());
+        assert_eq!(add_vault(s, "Edited"), Err(Error::PremiumRequired));
+        s.store().unwrap().list_vaults().unwrap();
+    }
+    // The personal vault keeps being editable.
+    assert!(!personal.is_read_only());
+    personal
+        .write(3, |st, ctx| st.create_tag(ctx, "tag", "#2563EB"))
+        .unwrap();
+
+    premium::set_gate(Some(Entitlement {
+        active: true,
+        expires_at: None,
+    }));
+    add_vault(&mut shared, "Edited").unwrap();
+}
