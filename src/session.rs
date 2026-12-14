@@ -13,7 +13,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::{Error, Result};
 use crate::keys::{DeviceEnrollment, DeviceKey, VaultHeader, VaultKeys};
 use crate::member_keys::{self, IdentityKey, MemberPublicKey};
-use crate::models::{PremiumRecord, PremiumStore, PremiumTerm, Snapshot};
+use crate::models::{BreachRecord, PremiumRecord, PremiumStore, PremiumTerm, Snapshot};
 use crate::ops::{non_empty, VaultStore, WriteCtx};
 use crate::premium::Entitlement;
 use crate::recovery::RecoveryKey;
@@ -46,6 +46,15 @@ pub struct AuditReport {
     pub old: Vec<String>,
     /// Credential items with a password and a URL but no `totp` field.
     pub missing_2fa: Vec<String>,
+}
+
+/// Stored breach check results. See [`Session::breach_state`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BreachState {
+    /// Latest check that still applies to some item; `None` if there is none.
+    pub checked_at: Option<i64>,
+    /// `(item_id, times seen)` of the passwords found in breaches.
+    pub breached: Vec<(String, u64)>,
 }
 
 /// Strength of one item's password. See [`Session::password_strengths`].
@@ -536,7 +545,8 @@ impl<S: VaultStore> Session<S> {
     }
 
     /// Security score of the vault with its suggested fixes, built on [`Self::security_audit`].
-    /// `breached` holds the ids the opt-in breach check matched, or `None` if it was not run.
+    /// `breached` holds the ids the opt-in breach check matched; `None` uses the stored results
+    /// ([`Self::breach_state`]), if any.
     pub fn security_score(
         &self,
         now_ms: i64,
@@ -544,7 +554,141 @@ impl<S: VaultStore> Session<S> {
         breached: Option<&[String]>,
     ) -> Result<crate::score::SecurityScore> {
         let (report, passwords) = self.audit(now_ms, old_after_days)?;
+        let stored: Vec<String>;
+        let breached = match breached {
+            Some(ids) => Some(ids),
+            None => {
+                let state = self.breach_state()?;
+                stored = state.breached.into_iter().map(|(id, _)| id).collect();
+                state.checked_at.map(|_| stored.as_slice())
+            }
+        };
         Ok(crate::score::compute(&report, &passwords, breached))
+    }
+
+    /// Shared and member vaults never store audit results: other people would read them.
+    fn keeps_audit_results(&self) -> bool {
+        !self.shared && !self.header.is_member()
+    }
+
+    /// Stored breach check results that still match the item's current password.
+    pub fn breach_state(&self) -> Result<BreachState> {
+        let store = self.store()?;
+        let mut state = BreachState::default();
+        // A shared vault may carry entries written by another member: never trust them.
+        if !self.keeps_audit_results() {
+            return Ok(state);
+        }
+        let current: std::collections::HashMap<String, i64> =
+            store.password_versions()?.into_iter().collect();
+        for r in store.breach_records()? {
+            if current.get(&r.item_id) != Some(&r.password_updated_at) {
+                continue;
+            }
+            let Some(checked_at) = r.checked_at else {
+                continue;
+            };
+            state.checked_at = state.checked_at.max(Some(checked_at));
+            if r.count > 0 {
+                state.breached.push((r.item_id, r.count));
+            }
+        }
+        Ok(state)
+    }
+
+    /// Keep the result of a breach check (ADR 0056): `(item_id, prefix, count)` for every item
+    /// checked, `count == 0` included, with the prefix [`Self::breach_prefixes`] gave for it. An
+    /// entry whose password has changed since (its prefix differs) is ignored, as are ids without
+    /// a password. [`Error::InvalidInput`] on a shared vault, whose results stay in the host's
+    /// memory.
+    pub fn save_breach_results(
+        &mut self,
+        now_ms: i64,
+        results: &[(String, String, u64)],
+    ) -> Result<()> {
+        if !self.keeps_audit_results() {
+            return Err(Error::InvalidInput);
+        }
+        let current: std::collections::HashMap<String, i64> =
+            self.store()?.password_versions()?.into_iter().collect();
+        let prefixes: std::collections::HashMap<String, String> =
+            self.breach_prefixes()?.into_iter().collect();
+        let records: Vec<BreachRecord> = results
+            .iter()
+            .filter(|(id, prefix, _)| prefixes.get(id) == Some(prefix))
+            .filter_map(|(id, _, count)| {
+                Some(BreachRecord {
+                    item_id: id.clone(),
+                    count: *count,
+                    password_updated_at: *current.get(id)?,
+                    checked_at: Some(now_ms),
+                    updated_at: now_ms,
+                    updated_by: String::new(),
+                })
+            })
+            .collect();
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.write(now_ms, |st, ctx| st.put_breach_records(ctx, &records))
+    }
+
+    /// Forget the breach results this device holds (the user turned the check off). Results
+    /// another device has not synced yet can come back later, so hosts call this again while the
+    /// check is off.
+    pub fn clear_breach_results(&mut self, now_ms: i64) -> Result<()> {
+        let records: Vec<BreachRecord> = self
+            .store()?
+            .breach_records()?
+            .into_iter()
+            .filter(|r| r.checked_at.is_some())
+            .map(|r| BreachRecord {
+                count: 0,
+                password_updated_at: 0,
+                checked_at: None,
+                ..r
+            })
+            .collect();
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.write(now_ms, |st, ctx| st.put_breach_records(ctx, &records))
+    }
+
+    /// Note today's score in the history, from local metrics only (breach results are left out so
+    /// the trend does not depend on the opt-in). Writes nothing if unchanged or on a shared vault.
+    pub fn record_score(&mut self, now_ms: i64, old_after_days: u32) -> Result<()> {
+        if !self.keeps_audit_results() {
+            return Ok(());
+        }
+        let (report, passwords) = self.audit(now_ms, old_after_days)?;
+        if passwords.is_empty() {
+            return Ok(());
+        }
+        let score = crate::score::compute(&report, &passwords, None).score;
+        let day = now_ms.div_euclid(86_400_000);
+        if self
+            .store()?
+            .score_history()?
+            .iter()
+            .any(|r| r.day == day && r.score == score)
+        {
+            return Ok(());
+        }
+        self.write(now_ms, |st, ctx| st.put_score(ctx, day, score))
+    }
+
+    /// `(day since the Unix epoch, score)`, oldest first.
+    pub fn score_history(&self) -> Result<Vec<(i64, u32)>> {
+        let store = self.store()?;
+        if !self.keeps_audit_results() {
+            return Ok(Vec::new());
+        }
+        Ok(store
+            .score_history()?
+            .into_iter()
+            .map(|r| (r.day, r.score))
+            .collect())
     }
 
     /// The audit and the ids of every item that has a password.
@@ -737,8 +881,13 @@ impl<S: VaultStore> Session<S> {
     ) -> Result<()> {
         self.check_same_vault(file)?;
         let member = self.header.is_member();
+        let keeps_results = self.keeps_audit_results();
         let st = self.state.as_mut().ok_or(Error::Locked)?;
         let mut remote = vault_file::open_vault(file, &st.keys, side_blob)?;
+        if !keeps_results {
+            remote.score_history.clear();
+            remote.breach_records.clear();
+        }
         if member {
             // Identity keys belong to personal vaults only; never keep one sent into a shared vault.
             remote.identity_keys.clear();
@@ -854,6 +1003,8 @@ impl<S: VaultStore> Session<S> {
         let mut snapshot = vault_file::open_vault(file, &keys, side_blob)?;
         if header.is_member() {
             snapshot.premium_records.clear();
+            snapshot.score_history.clear();
+            snapshot.breach_records.clear();
         }
         let mut session = Self::new(device_id, header, keys, via_recovery, make_store)?;
         // Merging into the fresh, empty store adopts the snapshot (and validates its references).
@@ -1816,6 +1967,120 @@ mod tests {
         assert_eq!(score.reused.len(), 2);
         assert!(score.old.is_empty());
         assert_eq!(score.good.len(), 2);
+    }
+
+    #[test]
+    fn breach_results_are_kept_until_the_password_changes_or_they_are_cleared() {
+        let (mut s, _) = new_mem();
+        let a = add_login(&mut s, 10, "A", "vT9#kLq2$Zw8!mXc4Rp7");
+        let b = add_login(&mut s, 10, "B", "q8#Zr!pL2$vN7&xKd4Wm");
+        assert_eq!(s.breach_state().unwrap(), BreachState::default());
+        assert!(!s.security_score(20, 90, None).unwrap().breach_checked);
+
+        let checked = |s: &Session<MemStore>, id: &str, count| {
+            let prefix = s
+                .breach_prefixes()
+                .unwrap()
+                .into_iter()
+                .find(|(i, _)| i == id)
+                .map_or_else(String::new, |(_, p)| p);
+            (id.to_string(), prefix, count)
+        };
+        let results = [
+            checked(&s, &a, 7),
+            checked(&s, &b, 0),
+            checked(&s, "gone", 1),
+        ];
+        s.save_breach_results(20, &results).unwrap();
+        let state = s.breach_state().unwrap();
+        assert_eq!(state.checked_at, Some(20));
+        assert_eq!(state.breached, vec![(a.clone(), 7)]);
+        let score = s.security_score(30, 90, None).unwrap();
+        assert!(score.breach_checked);
+        assert_eq!(score.at_risk, vec![a.clone()]);
+
+        // A new password drops that item's result only.
+        s.write(40, |st, ctx| {
+            let detail = st.get_item(&a)?;
+            let field = detail.fields.iter().find(|f| f.kind == "password").unwrap();
+            let mut input = FieldInput::new("password", "password", "n3w!Pa55#word$Zx9Lq", true);
+            input.id = Some(field.id.clone());
+            st.update_item(
+                ctx,
+                &a,
+                &crate::ops::ItemUpdate {
+                    fields: Some(vec![input]),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let state = s.breach_state().unwrap();
+        assert!(state.breached.is_empty());
+        assert_eq!(state.checked_at, Some(20));
+        // A result fetched for the old password is not attached to the new one.
+        s.save_breach_results(45, &results[..1]).unwrap();
+        assert!(s.breach_state().unwrap().breached.is_empty());
+
+        // Deleting an item forgets its result.
+        s.save_breach_results(46, &[checked(&s, &a, 2)]).unwrap();
+        s.write(47, |st, ctx| st.delete_item(ctx, &a)).unwrap();
+        let left = s.store().unwrap().breach_records().unwrap();
+        assert!(left
+            .iter()
+            .all(|r| r.item_id != a || (r.count == 0 && r.checked_at.is_none())));
+
+        s.clear_breach_results(50).unwrap();
+        assert_eq!(s.breach_state().unwrap(), BreachState::default());
+    }
+
+    #[test]
+    fn score_history_keeps_one_entry_per_day_without_breach_results() {
+        let (mut s, _) = new_mem();
+        let day = 86_400_000i64;
+        s.record_score(day, 90).unwrap();
+        assert!(s.score_history().unwrap().is_empty());
+
+        let a = add_login(&mut s, day, "A", "vT9#kLq2$Zw8!mXc4Rp7");
+        let prefix = s.breach_prefixes().unwrap().remove(0).1;
+        s.save_breach_results(day, &[(a, prefix, 1)]).unwrap();
+        s.record_score(day + 1, 90).unwrap();
+        s.record_score(day + 2, 90).unwrap();
+        s.record_score(2 * day, 90).unwrap();
+        assert_eq!(s.score_history().unwrap(), vec![(1, 100), (2, 100)]);
+    }
+
+    #[test]
+    fn a_shared_vault_neither_keeps_nor_trusts_audit_results() {
+        let (mut s, _) = new_mem();
+        let a = add_login(&mut s, 10, "A", "vT9#kLq2$Zw8!mXc4Rp7");
+        // What another member could have written into the shared file.
+        s.write(20, |st, ctx| {
+            st.put_score(ctx, 0, 100)?;
+            let (item_id, password_updated_at) = st.password_versions()?.remove(0);
+            st.put_breach_records(
+                ctx,
+                &[BreachRecord {
+                    item_id,
+                    count: 9,
+                    password_updated_at,
+                    checked_at: Some(20),
+                    updated_at: 20,
+                    updated_by: String::new(),
+                }],
+            )
+        })
+        .unwrap();
+        s.mark_shared();
+        assert_eq!(s.breach_state().unwrap(), BreachState::default());
+        assert!(s.score_history().unwrap().is_empty());
+        assert!(!s.security_score(30, 90, None).unwrap().breach_checked);
+        assert_eq!(
+            s.save_breach_results(30, &[(a, "00000".into(), 1)]),
+            Err(Error::InvalidInput)
+        );
+        s.record_score(86_400_000, 90).unwrap();
+        assert_eq!(s.store().unwrap().score_history().unwrap().len(), 1);
     }
 
     #[test]

@@ -736,6 +736,14 @@ impl VaultStore for MemStore {
     fn delete_item(&mut self, ctx: &WriteCtx<'_>, id: &str) -> Result<()> {
         self.tx(ctx, |s| {
             let t = bump(live_item(s, id)?.updated_at, ctx.now_ms);
+            // The breach count of a deleted password is not kept.
+            for r in s.breach_records.iter_mut().filter(|r| r.item_id == id) {
+                r.count = 0;
+                r.password_updated_at = 0;
+                r.checked_at = None;
+                r.updated_at = bump(r.updated_at, ctx.now_ms);
+                r.updated_by = ctx.device_id.to_string();
+            }
             // Children use the same logical time so every table converges on one tombstone time.
             for f in s
                 .item_fields
@@ -1545,6 +1553,89 @@ impl VaultStore for MemStore {
                 updated_at,
                 updated_by: ctx.device_id.to_string(),
             });
+            Ok(())
+        })
+    }
+
+    fn password_versions(&self) -> Result<Vec<(String, i64)>> {
+        let mut out = Vec::new();
+        for summary in self.list_items()? {
+            let detail = self.get_item(&summary.id)?;
+            let Some(field) = detail.fields.iter().find(|f| f.kind == "password") else {
+                continue;
+            };
+            if let Some(f) = self.snap.item_fields.iter().find(|f| f.id == field.id) {
+                out.push((summary.id, f.updated_at));
+            }
+        }
+        Ok(out)
+    }
+
+    fn breach_records(&self) -> Result<Vec<crate::models::BreachRecord>> {
+        let mut out = self.snap.breach_records.clone();
+        out.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+        Ok(out)
+    }
+
+    fn put_breach_records(
+        &mut self,
+        ctx: &WriteCtx<'_>,
+        records: &[crate::models::BreachRecord],
+    ) -> Result<()> {
+        // The database stores the count as a signed integer; so does the file format.
+        if records.iter().any(|r| i64::try_from(r.count).is_err()) {
+            return Err(Error::InvalidInput);
+        }
+        self.tx(ctx, |s| {
+            for new in records {
+                let mut record = new.clone();
+                record.updated_at = ctx.now_ms;
+                record.updated_by = ctx.device_id.to_string();
+                match s
+                    .breach_records
+                    .iter_mut()
+                    .find(|r| r.item_id == new.item_id)
+                {
+                    Some(old) => {
+                        record.updated_at = bump(old.updated_at, ctx.now_ms);
+                        *old = record;
+                    }
+                    None => s.breach_records.push(record),
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn score_history(&self) -> Result<Vec<crate::models::ScoreSnapshot>> {
+        let mut out = self.snap.score_history.clone();
+        out.sort_by_key(|r| r.day);
+        Ok(out)
+    }
+
+    fn put_score(&mut self, ctx: &WriteCtx<'_>, day: i64, score: u32) -> Result<()> {
+        self.tx(ctx, |s| {
+            let mut updated_at = ctx.now_ms;
+            if let Some(i) = s.score_history.iter().position(|r| r.day == day) {
+                let old = s.score_history.get(i).ok_or(Error::NotFound)?;
+                if old.score == score {
+                    return Ok(());
+                }
+                updated_at = bump(old.updated_at, ctx.now_ms);
+                s.score_history.remove(i);
+            }
+            s.score_history.push(crate::models::ScoreSnapshot {
+                day,
+                score,
+                updated_at,
+                updated_by: ctx.device_id.to_string(),
+            });
+            s.score_history.sort_by_key(|r| r.day);
+            let extra = s
+                .score_history
+                .len()
+                .saturating_sub(crate::models::SCORE_HISTORY_DAYS);
+            s.score_history.drain(..extra);
             Ok(())
         })
     }

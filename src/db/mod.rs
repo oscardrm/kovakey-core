@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/008_identity_keys.sql"),
     include_str!("migrations/009_premium_records.sql"),
     include_str!("migrations/010_queue.sql"),
+    include_str!("migrations/011_audit_history.sql"),
 ];
 
 /// Latest schema version known to this build.
@@ -187,12 +188,16 @@ mod tests {
             // The migrated database round-trips through a snapshot.
             let snap = db.load_snapshot().unwrap();
             assert_eq!(snap.items.len(), 1);
-            // Existing items queue at their creation time (ADR 0054).
-            assert_eq!(snap.items[0].queued_at, snap.items[0].created_at);
+            // Existing items queue at their creation time (ADR 0054). From v10 on the column
+            // already exists, so these hand-written rows bypass the writer that fills it.
+            if from < 10 {
+                assert_eq!(snap.items[0].queued_at, snap.items[0].created_at);
+            }
             assert_eq!(snap.item_fields.len(), 1);
             assert_eq!(snap.item_tags.len(), 1);
             assert!(snap.identity_keys.is_empty());
             assert!(snap.premium_records.is_empty());
+            assert!(snap.score_history.is_empty() && snap.breach_records.is_empty());
             // The new table is usable after migrating.
             let mut db = db;
             db.put_premium_record(
@@ -205,6 +210,30 @@ mod tests {
             )
             .unwrap();
             assert_eq!(db.premium_records().unwrap().len(), 1);
+            let ctx = WriteCtx {
+                now_ms: 10,
+                device_id: "d1",
+            };
+            db.put_score(&ctx, 1, 80).unwrap();
+            db.put_breach_records(
+                &ctx,
+                &[crate::models::BreachRecord {
+                    item_id: "i".into(),
+                    count: 3,
+                    password_updated_at: 5,
+                    checked_at: Some(10),
+                    updated_at: 0,
+                    updated_by: String::new(),
+                }],
+            )
+            .unwrap();
+            assert_eq!(db.score_history().unwrap().len(), 1);
+            assert_eq!(db.password_versions().unwrap(), [("i".to_string(), 5)]);
+            let after = db.load_snapshot().unwrap();
+            assert_eq!(
+                (after.score_history.len(), after.breach_records.len()),
+                (1, 1)
+            );
             // Pre-vault data lands in the fixed default vault, which exists after migrating.
             assert_eq!(snap.items[0].vault_id, "default");
             assert!(snap

@@ -18,9 +18,9 @@ use super::{db_err, Database};
 use crate::error::{Error, Result};
 use crate::merge::merge;
 use crate::models::{
-    Attachment, BlockKind, Category, CategoryField, HistoryEntry, IdentityKeyRecord, Item,
-    ItemField, ItemTag, ItemType, NoteBlock, NoteImage, Passkey, PremiumRecord, PremiumStore,
-    PremiumTerm, Snapshot, Tag, VaultMeta,
+    Attachment, BlockKind, BreachRecord, Category, CategoryField, HistoryEntry, IdentityKeyRecord,
+    Item, ItemField, ItemTag, ItemType, NoteBlock, NoteImage, Passkey, PremiumRecord, PremiumStore,
+    PremiumTerm, ScoreSnapshot, Snapshot, Tag, VaultMeta, SCORE_HISTORY_DAYS,
 };
 
 fn corrupt(idx: usize, e: Error) -> rusqlite::Error {
@@ -288,6 +288,17 @@ fn read_all(conn: &Connection) -> Result<Snapshot> {
             })
         },
     )?;
+    let score_history = query(
+        conn,
+        "SELECT day,score,updated_at,updated_by FROM score_history ORDER BY day",
+        score_row,
+    )?;
+    let breach_records = query(
+        conn,
+        "SELECT item_id,count,password_updated_at,checked_at,updated_at,updated_by
+         FROM breach_records ORDER BY item_id",
+        breach_row,
+    )?;
     let premium_records = query(
         conn,
         "SELECT store,lifetime,expires_at,updated_at,updated_by FROM premium_records ORDER BY store",
@@ -307,7 +318,44 @@ fn read_all(conn: &Connection) -> Result<Snapshot> {
         passkeys,
         identity_keys,
         premium_records,
+        score_history,
+        breach_records,
     })
+}
+
+/// A `score_history` row selected as `day,score,updated_at,updated_by`.
+pub(super) fn score_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScoreSnapshot> {
+    Ok(ScoreSnapshot {
+        day: r.get(0)?,
+        score: r.get(1)?,
+        updated_at: r.get(2)?,
+        updated_by: r.get(3)?,
+    })
+}
+
+/// A `breach_records` row selected as
+/// `item_id,count,password_updated_at,checked_at,updated_at,updated_by`.
+pub(super) fn breach_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BreachRecord> {
+    Ok(BreachRecord {
+        item_id: r.get(0)?,
+        // The column is CHECKed non-negative.
+        count: r.get::<_, i64>(1)?.unsigned_abs(),
+        password_updated_at: r.get(2)?,
+        checked_at: r.get(3)?,
+        updated_at: r.get(4)?,
+        updated_by: r.get(5)?,
+    })
+}
+
+/// Drop the days beyond the newest [`SCORE_HISTORY_DAYS`].
+pub(super) fn prune_scores(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM score_history WHERE day NOT IN
+           (SELECT day FROM score_history ORDER BY day DESC LIMIT ?1)",
+        params![SCORE_HISTORY_DAYS as i64],
+    )
+    .map_err(db_err)?;
+    Ok(())
 }
 
 /// A `premium_records` row selected as `store,lifetime,expires_at,updated_at,updated_by`.
@@ -570,6 +618,30 @@ fn write_all(conn: &Connection, snap: &Snapshot) -> Result<()> {
                 k.updated_by,
                 k.deleted_at
             ],
+        )
+        .map_err(db_err)?;
+    }
+    for s in &snap.score_history {
+        conn.execute(
+            "INSERT INTO score_history(day,score,updated_at,updated_by) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(day) DO UPDATE SET score=excluded.score,updated_at=excluded.updated_at,
+               updated_by=excluded.updated_by
+             WHERE (excluded.updated_at,excluded.updated_by) >= (score_history.updated_at,score_history.updated_by)",
+            params![s.day, s.score, s.updated_at, s.updated_by],
+        )
+        .map_err(db_err)?;
+    }
+    prune_scores(conn)?;
+    for b in &snap.breach_records {
+        let count = i64::try_from(b.count).map_err(|_| Error::Corrupted)?;
+        conn.execute(
+            "INSERT INTO breach_records(item_id,count,password_updated_at,checked_at,updated_at,updated_by)
+             VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(item_id) DO UPDATE SET count=excluded.count,
+               password_updated_at=excluded.password_updated_at,checked_at=excluded.checked_at,
+               updated_at=excluded.updated_at,updated_by=excluded.updated_by
+             WHERE (excluded.updated_at,excluded.updated_by) >= (breach_records.updated_at,breach_records.updated_by)",
+            params![b.item_id, count, b.password_updated_at, b.checked_at, b.updated_at, b.updated_by],
         )
         .map_err(db_err)?;
     }
