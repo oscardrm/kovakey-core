@@ -532,6 +532,23 @@ impl<S: VaultStore> Session<S> {
     /// Local Security Audit: weak, reused, old and missing-2FA items, computed in memory with no
     /// network access. `old_after_days` is the age threshold for `old`; `now_ms` is Unix ms UTC.
     pub fn security_audit(&self, now_ms: i64, old_after_days: u32) -> Result<AuditReport> {
+        Ok(self.audit(now_ms, old_after_days)?.0)
+    }
+
+    /// Security score of the vault with its suggested fixes, built on [`Self::security_audit`].
+    /// `breached` holds the ids the opt-in breach check matched, or `None` if it was not run.
+    pub fn security_score(
+        &self,
+        now_ms: i64,
+        old_after_days: u32,
+        breached: Option<&[String]>,
+    ) -> Result<crate::score::SecurityScore> {
+        let (report, passwords) = self.audit(now_ms, old_after_days)?;
+        Ok(crate::score::compute(&report, &passwords, breached))
+    }
+
+    /// The audit and the ids of every item that has a password.
+    fn audit(&self, now_ms: i64, old_after_days: u32) -> Result<(AuditReport, Vec<String>)> {
         use crate::generator::Strength;
         let strengths = self.password_strengths()?;
         let with_password: std::collections::HashSet<&str> =
@@ -570,7 +587,8 @@ impl<S: VaultStore> Session<S> {
                 report.missing_2fa.push(summary.id);
             }
         }
-        Ok(report)
+        let passwords = strengths.into_iter().map(|p| p.item_id).collect();
+        Ok((report, passwords))
     }
 
     /// Groups of live items whose primary password (first `password` field) is identical.
@@ -1791,6 +1809,13 @@ mod tests {
         assert!(r.reused[0].contains(&strong) && r.reused[0].contains(&dup));
         assert_eq!(r.missing_2fa, vec![no_2fa]);
         assert!(!r.missing_2fa.contains(&with_2fa));
+
+        let score = s.security_score(100 * day, 90, None).unwrap();
+        assert_eq!(score.total, 5);
+        assert_eq!(score.at_risk.len(), 1);
+        assert_eq!(score.reused.len(), 2);
+        assert!(score.old.is_empty());
+        assert_eq!(score.good.len(), 2);
     }
 
     #[test]
