@@ -7,7 +7,10 @@ use crate::models::Snapshot;
 use crate::side_blob::{is_external, sha256_hex};
 
 /// Newest snapshot payload format version this build can read and write.
-pub const SNAPSHOT_FORMAT_VERSION: u8 = 10;
+pub const SNAPSHOT_FORMAT_VERSION: u8 = 11;
+
+/// Version written when the snapshot has a score history or breach results (ADR 0056).
+const AUDIT_FORMAT_VERSION: u8 = 11;
 
 /// Version written when an item has a queue position other than its creation time, that is, it
 /// was restored from the Trash (ADR 0054). Vaults where that never happened stay on a lower
@@ -57,7 +60,7 @@ pub struct ExternalBlob<'a> {
 /// Resolver for externalized image bytes: `(sha256_hex, size) -> bytes`.
 pub type ImageResolver<'a> = dyn FnMut(&str, u64) -> Result<Zeroizing<Vec<u8>>> + 'a;
 
-/// Serialize `snapshot` at v9 if it has a Premium record (ADR 0048; appended after the v8 parts), else v8 if it has post-quantum identity keys, v7 if it has identity keys, v6 if it has passkeys, v5 if it has attachments, else v4 (v2 = the frozen v1 payload followed by
+/// Serialize `snapshot` at v11 if it has a score history or breach results (ADR 0056), else v10 if an item was restored (ADR 0054), else at v9 if it has a Premium record (ADR 0048; appended after the v8 parts), else v8 if it has post-quantum identity keys, v7 if it has identity keys, v6 if it has passkeys, v5 if it has attachments, else v4 (v2 = the frozen v1 payload followed by
 /// the category extension: preset keys and category field templates; v3 appends the Trash
 /// extension: the trash time of each trashed item; v4 appends the Vaults extension: each item's
 /// vault and the tombstone time of deleted vaults; v5 appends attachments; v6 appends passkeys; v7 appends identity keys; v8 allows post-quantum identity keys in the
@@ -68,7 +71,9 @@ pub type ImageResolver<'a> = dyn FnMut(&str, u64) -> Result<Zeroizing<Vec<u8>>> 
 /// a mismatch is [`Error::InvalidInput`]. Images above the side-blob threshold are replaced by a
 /// reference and returned in [`EncodedSnapshot::external`].
 pub fn encode_snapshot(snapshot: &Snapshot) -> Result<EncodedSnapshot<'_>> {
-    let version = if snapshot.items.iter().any(|i| i.queued_at != i.created_at) {
+    let version = if !snapshot.score_history.is_empty() || !snapshot.breach_records.is_empty() {
+        AUDIT_FORMAT_VERSION
+    } else if snapshot.items.iter().any(|i| i.queued_at != i.created_at) {
         QUEUE_FORMAT_VERSION
     } else if !snapshot.premium_records.is_empty() {
         PREMIUM_FORMAT_VERSION
@@ -127,6 +132,9 @@ fn encode_at(snapshot: &Snapshot, version: u8) -> Result<EncodedSnapshot<'_>> {
     if version >= 10 {
         parts.push(ser(&v10::Ext::from_snapshot(snapshot))?);
     }
+    if version >= 11 {
+        parts.push(ser(&v11::Ext::from_snapshot(snapshot))?);
+    }
     let mut payload = Zeroizing::new(Vec::with_capacity(parts.iter().map(|p| p.len()).sum()));
     for part in &parts {
         payload.extend_from_slice(part);
@@ -150,7 +158,7 @@ pub fn decode_snapshot(
 ) -> Result<Snapshot> {
     match version {
         1 => v1::decode(bytes, resolve),
-        2..=10 => {
+        2..=11 => {
             let (mut snap, rest) = v1::decode_prefix(bytes, resolve)?;
             let (ext, rest) =
                 postcard::take_from_bytes::<v2::Ext>(rest).map_err(|_| Error::Corrupted)?;
@@ -211,6 +219,14 @@ pub fn decode_snapshot(
             } else {
                 rest
             };
+            let rest = if version >= 11 {
+                let (audit, rest) =
+                    postcard::take_from_bytes::<v11::Ext>(rest).map_err(|_| Error::Corrupted)?;
+                audit.apply(&mut snap)?;
+                rest
+            } else {
+                rest
+            };
             if !rest.is_empty() {
                 return Err(Error::Corrupted);
             }
@@ -226,7 +242,7 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
     match version {
         1 => v1::external_refs(bytes),
         2..=4 => v1::external_refs_prefix(bytes),
-        5..=10 => {
+        5..=11 => {
             let (mut refs, rest) = v1::external_refs_split(bytes)?;
             let (_, rest) =
                 postcard::take_from_bytes::<v2::Ext>(rest).map_err(|_| Error::Corrupted)?;
@@ -266,6 +282,13 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
             } else {
                 rest
             };
+            let rest = if version >= 11 {
+                postcard::take_from_bytes::<v11::Ext>(rest)
+                    .map_err(|_| Error::Corrupted)?
+                    .1
+            } else {
+                rest
+            };
             if !rest.is_empty() {
                 return Err(Error::Corrupted);
             }
@@ -278,7 +301,7 @@ pub fn external_image_refs(version: u8, bytes: &[u8]) -> Result<Vec<(String, u64
 
 /// Whether this build can decode `version`.
 pub fn is_supported_version(version: u8) -> bool {
-    matches!(version, 1..=10)
+    matches!(version, 1..=11)
 }
 
 /// Wire format v1. **Frozen**: postcard is not self-describing, so any change to these types
@@ -1378,6 +1401,102 @@ mod v9 {
     }
 }
 
+/// Wire format v11 (ADR 0056): score history and breach check results.
+mod v11 {
+    use serde::{Deserialize, Serialize};
+
+    use crate::error::{Error, Result};
+    use crate::models::{BreachRecord, ScoreSnapshot, Snapshot, SCORE_HISTORY_DAYS};
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(super) struct ScoreW {
+        day: i64,
+        score: u32,
+        updated_at: i64,
+        updated_by: String,
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(super) struct BreachW {
+        item_id: String,
+        count: u64,
+        password_updated_at: i64,
+        checked_at: Option<i64>,
+        updated_at: i64,
+        updated_by: String,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Ext {
+        pub(super) scores: Vec<ScoreW>,
+        pub(super) breaches: Vec<BreachW>,
+    }
+
+    impl Ext {
+        pub fn from_snapshot(s: &Snapshot) -> Self {
+            Self {
+                scores: s
+                    .score_history
+                    .iter()
+                    .map(|r| ScoreW {
+                        day: r.day,
+                        score: r.score,
+                        updated_at: r.updated_at,
+                        updated_by: r.updated_by.clone(),
+                    })
+                    .collect(),
+                breaches: s
+                    .breach_records
+                    .iter()
+                    .map(|r| BreachW {
+                        item_id: r.item_id.clone(),
+                        count: r.count,
+                        password_updated_at: r.password_updated_at,
+                        checked_at: r.checked_at,
+                        updated_at: r.updated_at,
+                        updated_by: r.updated_by.clone(),
+                    })
+                    .collect(),
+            }
+        }
+
+        pub fn apply(self, snap: &mut Snapshot) -> Result<()> {
+            // A repeated key, an impossible score or an oversized history means damage.
+            let mut days = std::collections::HashSet::new();
+            let mut items = std::collections::HashSet::new();
+            if self.scores.len() > SCORE_HISTORY_DAYS
+                || !self
+                    .scores
+                    .iter()
+                    .all(|s| s.score <= 100 && days.insert(s.day))
+                || !self.breaches.iter().all(|b| {
+                    // SQLite stores the count as a signed integer.
+                    i64::try_from(b.count).is_ok() && items.insert(b.item_id.as_str())
+                })
+            {
+                return Err(Error::Corrupted);
+            }
+            snap.score_history
+                .extend(self.scores.into_iter().map(|w| ScoreSnapshot {
+                    day: w.day,
+                    score: w.score,
+                    updated_at: w.updated_at,
+                    updated_by: w.updated_by,
+                }));
+            snap.breach_records
+                .extend(self.breaches.into_iter().map(|w| BreachRecord {
+                    item_id: w.item_id,
+                    count: w.count,
+                    password_updated_at: w.password_updated_at,
+                    checked_at: w.checked_at,
+                    updated_at: w.updated_at,
+                    updated_by: w.updated_by,
+                }));
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod fixtures {
     use std::collections::BTreeSet;
@@ -1427,6 +1546,8 @@ pub(crate) mod fixtures {
             images.push(image("img-big", pattern(65_537)));
         }
         Snapshot {
+            score_history: Vec::new(),
+            breach_records: Vec::new(),
             category_fields: vec![
                 CategoryField {
                     id: "cf-1".into(),
@@ -1764,7 +1885,7 @@ mod tests {
     fn unknown_versions_are_rejected_before_parsing() {
         let snap = sample(false);
         let enc = encode_snapshot(&snap).unwrap();
-        for v in [0u8, 11, 255] {
+        for v in [0u8, 12, 255] {
             let r = decode_snapshot(v, &enc.payload, &mut no_resolver());
             assert_eq!(r.err(), Some(Error::UnsupportedVersion), "v{v}");
         }
@@ -1790,6 +1911,51 @@ mod tests {
         let ext = super::v10::Ext::from_snapshot(&snap);
         snap.items.clear();
         assert_eq!(ext.apply(&mut snap).err(), Some(Error::Corrupted));
+    }
+
+    fn audit_sample() -> Snapshot {
+        let mut snap = sample(false);
+        snap.score_history = vec![crate::models::ScoreSnapshot {
+            day: 20_000,
+            score: 72,
+            updated_at: 5,
+            updated_by: "dev-a".into(),
+        }];
+        snap.breach_records = vec![crate::models::BreachRecord {
+            item_id: "item-1".into(),
+            count: 12,
+            password_updated_at: 4,
+            checked_at: Some(6),
+            updated_at: 6,
+            updated_by: "dev-a".into(),
+        }];
+        snap
+    }
+
+    #[test]
+    fn v11_round_trips_the_history_and_breach_results() {
+        let snap = audit_sample();
+        let enc = encode_snapshot(&snap).unwrap();
+        assert_eq!(enc.version, 11);
+        let back = decode_snapshot(11, &enc.payload, &mut no_resolver()).unwrap();
+        assert_eq!(back, snap);
+        let cut = &enc.payload[..enc.payload.len() - 1];
+        assert_eq!(
+            decode_snapshot(11, cut, &mut no_resolver()).err(),
+            Some(Error::Corrupted)
+        );
+        assert_ne!(encode_snapshot(&sample(false)).unwrap().version, 11);
+    }
+
+    #[test]
+    fn v11_rejects_repeated_entries() {
+        let mut snap = audit_sample();
+        snap.score_history.push(snap.score_history[0].clone());
+        let ext = super::v11::Ext::from_snapshot(&snap);
+        assert_eq!(
+            ext.apply(&mut Snapshot::default()).err(),
+            Some(Error::Corrupted)
+        );
     }
 
     #[test]

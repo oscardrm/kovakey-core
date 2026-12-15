@@ -21,8 +21,9 @@ use zeroize::Zeroizing;
 use super::{db_err, Database};
 use crate::error::{Error, Result};
 use crate::models::{
-    BlockKind, Category, CategoryField, HistoryEntry, IdentityKeyRecord, ItemType, NoteBlock,
-    PremiumRecord, PremiumStore, PremiumTerm, Snapshot, Tag, VaultMeta, DEFAULT_VAULT_ID,
+    BlockKind, BreachRecord, Category, CategoryField, HistoryEntry, IdentityKeyRecord, ItemType,
+    NoteBlock, PremiumRecord, PremiumStore, PremiumTerm, ScoreSnapshot, Snapshot, Tag, VaultMeta,
+    DEFAULT_VAULT_ID,
 };
 use crate::notes::detect_language;
 use crate::ops::{
@@ -799,6 +800,13 @@ impl Database {
         let tx = self.begin(ctx)?;
         let cur = live_item(&tx, id)?;
         let t = bump(cur.updated_at, ctx.now_ms);
+        // The breach count of a deleted password is not kept.
+        tx.execute(
+            "UPDATE breach_records SET count=0,password_updated_at=0,checked_at=NULL,
+               updated_at=max(?2,updated_at+1),updated_by=?3 WHERE item_id=?1",
+            params![id, ctx.now_ms, ctx.device_id],
+        )
+        .map_err(db_err)?;
         // Children use the same logical time so every table converges on one tombstone time.
         for f in live_fields(&tx, id)? {
             tx.execute(
@@ -1634,6 +1642,106 @@ impl Database {
         tx.commit().map_err(db_err)
     }
 
+    /// See [`crate::ops::VaultStore::password_versions`].
+    pub fn password_versions(&self) -> Result<Vec<(String, i64)>> {
+        let mut out = Vec::new();
+        for summary in self.list_items()? {
+            let detail = self.get_item(&summary.id)?;
+            let Some(field) = detail.fields.iter().find(|f| f.kind == "password") else {
+                continue;
+            };
+            let at = self
+                .conn()
+                .query_row(
+                    "SELECT updated_at FROM item_fields WHERE id=?1",
+                    params![field.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            out.push((summary.id, at));
+        }
+        Ok(out)
+    }
+
+    /// See [`crate::ops::VaultStore::breach_records`].
+    pub fn breach_records(&self) -> Result<Vec<BreachRecord>> {
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "SELECT item_id,count,password_updated_at,checked_at,updated_at,updated_by
+                 FROM breach_records ORDER BY item_id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], super::snapshot::breach_row)
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    /// See [`crate::ops::VaultStore::put_breach_records`].
+    pub fn put_breach_records(
+        &mut self,
+        ctx: &WriteCtx<'_>,
+        records: &[BreachRecord],
+    ) -> Result<()> {
+        let tx = self.begin(ctx)?;
+        for r in records {
+            let count = i64::try_from(r.count).map_err(|_| Error::InvalidInput)?;
+            tx.execute(
+                "INSERT INTO breach_records(item_id,count,password_updated_at,checked_at,updated_at,updated_by)
+                 VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(item_id) DO UPDATE SET count=excluded.count,
+                   password_updated_at=excluded.password_updated_at,checked_at=excluded.checked_at,
+                   updated_at=max(excluded.updated_at,breach_records.updated_at+1),
+                   updated_by=excluded.updated_by",
+                params![
+                    r.item_id,
+                    count,
+                    r.password_updated_at,
+                    r.checked_at,
+                    ctx.now_ms,
+                    ctx.device_id
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// See [`crate::ops::VaultStore::score_history`].
+    pub fn score_history(&self) -> Result<Vec<ScoreSnapshot>> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT day,score,updated_at,updated_by FROM score_history ORDER BY day")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], super::snapshot::score_row)
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    /// See [`crate::ops::VaultStore::put_score`].
+    pub fn put_score(&mut self, ctx: &WriteCtx<'_>, day: i64, score: u32) -> Result<()> {
+        if self
+            .score_history()?
+            .iter()
+            .any(|r| r.day == day && r.score == score)
+        {
+            return Ok(());
+        }
+        let tx = self.begin(ctx)?;
+        tx.execute(
+            "INSERT INTO score_history(day,score,updated_at,updated_by) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(day) DO UPDATE SET score=excluded.score,
+               updated_at=max(excluded.updated_at,score_history.updated_at+1),
+               updated_by=excluded.updated_by",
+            params![day, score, ctx.now_ms, ctx.device_id],
+        )
+        .map_err(db_err)?;
+        super::snapshot::prune_scores(&tx)?;
+        tx.commit().map_err(db_err)
+    }
+
     /// Live identity keys, oldest first (core-internal: includes the private keys).
     pub fn live_identity_keys(&self) -> Result<Vec<IdentityKeyRecord>> {
         let mut stmt = self
@@ -2005,6 +2113,11 @@ impl VaultStore for Database {
         fn delete_passkey(&mut Self, ctx: &WriteCtx<'_>, id: &str) -> Result<()>;
         fn premium_records(&Self) -> Result<Vec<PremiumRecord>>;
         fn put_premium_record(&mut Self, ctx: &WriteCtx<'_>, store: PremiumStore, term: PremiumTerm) -> Result<()>;
+        fn password_versions(&Self) -> Result<Vec<(String, i64)>>;
+        fn breach_records(&Self) -> Result<Vec<BreachRecord>>;
+        fn put_breach_records(&mut Self, ctx: &WriteCtx<'_>, records: &[BreachRecord]) -> Result<()>;
+        fn score_history(&Self) -> Result<Vec<ScoreSnapshot>>;
+        fn put_score(&mut Self, ctx: &WriteCtx<'_>, day: i64, score: u32) -> Result<()>;
         fn live_identity_keys(&Self) -> Result<Vec<IdentityKeyRecord>>;
         fn live_identity_public_keys(&Self) -> Result<Vec<Vec<u8>>>;
         fn add_identity_key(&mut Self, ctx: &WriteCtx<'_>, private_key: &[u8], public_key: &[u8]) -> Result<String>;

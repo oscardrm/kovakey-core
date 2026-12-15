@@ -553,6 +553,23 @@ pub trait VaultStore {
         term: crate::models::PremiumTerm,
     ) -> Result<()>;
 
+    /// `(item_id, updated_at)` of the primary password field of every live item that has one.
+    fn password_versions(&self) -> Result<Vec<(String, i64)>>;
+    /// Breach check results, one per item.
+    fn breach_records(&self) -> Result<Vec<crate::models::BreachRecord>>;
+    /// Replace the results of these items. The write stamps of `records` are ignored: each is
+    /// stamped later than the one it replaces.
+    fn put_breach_records(
+        &mut self,
+        ctx: &WriteCtx<'_>,
+        records: &[crate::models::BreachRecord],
+    ) -> Result<()>;
+    /// Score history, oldest day first.
+    fn score_history(&self) -> Result<Vec<crate::models::ScoreSnapshot>>;
+    /// Set the score of `day`, keeping the newest [`crate::models::SCORE_HISTORY_DAYS`] days.
+    /// Writes nothing if it is unchanged.
+    fn put_score(&mut self, ctx: &WriteCtx<'_>, day: i64, score: u32) -> Result<()>;
+
     /// Live identity keys for shared member vaults, oldest first. **Core-internal**: carries the
     /// private keys; never expose it through FFI/wasm (see [`crate::session::Session`]).
     fn live_identity_keys(&self) -> Result<Vec<crate::models::IdentityKeyRecord>>;

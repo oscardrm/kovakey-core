@@ -762,6 +762,40 @@ pub struct PremiumRecord {
     pub updated_by: String,
 }
 
+/// Days of score history kept (ADR 0056).
+pub const SCORE_HISTORY_DAYS: usize = 365;
+
+/// The security score of one UTC day (ADR 0056). Only the number and the date are kept.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ScoreSnapshot {
+    /// Days since the Unix epoch, UTC.
+    pub day: i64,
+    /// 0-100, from local metrics only.
+    pub score: u32,
+    /// When it was written, Unix ms UTC.
+    pub updated_at: i64,
+    /// Device id of the writer.
+    pub updated_by: String,
+}
+
+/// Result of the opt-in breach check for one item's password (ADR 0056). It holds nothing derived
+/// from the password.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BreachRecord {
+    /// Item the password belongs to.
+    pub item_id: String,
+    /// Times the password appears in known breaches.
+    pub count: u64,
+    /// `updated_at` of the password field that was checked; the record is stale otherwise.
+    pub password_updated_at: i64,
+    /// When it was checked, Unix ms UTC; `None` once the user cleared the results.
+    pub checked_at: Option<i64>,
+    /// When it was written, Unix ms UTC.
+    pub updated_at: i64,
+    /// Device id of the writer.
+    pub updated_by: String,
+}
+
 /// Everything that is merged between two copies of one vault.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -791,4 +825,8 @@ pub struct Snapshot {
     pub identity_keys: Vec<IdentityKeyRecord>,
     /// Premium expiry entries, at most one per store. Meaningful in personal vaults only.
     pub premium_records: Vec<PremiumRecord>,
+    /// Score per day, at most [`SCORE_HISTORY_DAYS`]. Personal vaults only.
+    pub score_history: Vec<ScoreSnapshot>,
+    /// Breach check results, at most one per item. Personal vaults only.
+    pub breach_records: Vec<BreachRecord>,
 }
