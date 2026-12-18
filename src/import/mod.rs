@@ -1,13 +1,25 @@
 //! Importers for other password managers (ADR 0005). Parsing and mapping live here so every UI
 //! shares them; UIs only pick a file, show the [`ImportPreview`] and call [`import_items`].
 //!
-//! Supported today: Enpass JSON ([`enpass::parse_json`]). Values are never logged: every type
-//! holding imported secrets redacts its `Debug` output and is wiped on drop.
+//! [`parse`] recognizes Enpass JSON, KovaKey JSON, Bitwarden (CSV and JSON) and the password CSV
+//! of Chrome/Edge, Firefox, Safari and 1Password; encrypted KovaKey files go through
+//! [`kovakey::parse_encrypted`]. Values are never logged: every type holding imported secrets
+//! redacts its `Debug` output and is wiped on drop.
 
+mod bitwarden;
+mod csv;
+mod csv_formats;
+mod detect;
 pub mod enpass;
 pub mod kovakey;
+mod mapping;
 
-use std::collections::HashSet;
+pub use detect::{parse, ImportFormat};
+
+#[cfg(test)]
+mod format_tests;
+
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use zeroize::Zeroize;
@@ -67,6 +79,25 @@ impl Drop for ImportItem {
 }
 
 impl ImportItem {
+    /// Whether `other` would be written exactly like this item.
+    fn same_content(&self, other: &Self) -> bool {
+        self.item_type == other.item_type
+            && self.title == other.title
+            && self.url == other.url
+            && self.note == other.note
+            && self.tags == other.tags
+            && self.preset_key == other.preset_key
+            && self.favorite == other.favorite
+            && self.password_history == other.password_history
+            && self.fields.len() == other.fields.len()
+            && self.fields.iter().zip(&other.fields).all(|(a, b)| {
+                a.name == b.name
+                    && a.kind == b.kind
+                    && a.value == b.value
+                    && a.is_secret == b.is_secret
+            })
+    }
+
     /// Identity used to detect duplicates: lower-cased title, URL and first plain
     /// username / e-mail value. Secrets are never part of it.
     pub fn duplicate_key(&self) -> DuplicateKey {
@@ -99,6 +130,8 @@ pub struct ImportPreview {
     pub skipped_trashed: u32,
     /// Entries skipped because they had no usable content.
     pub skipped_invalid: u32,
+    /// Passkeys present in the file that are not imported.
+    pub skipped_passkeys: u32,
 }
 
 /// Outcome of [`import_items`].
@@ -114,12 +147,31 @@ pub struct ImportReport {
     pub tags_created: u32,
 }
 
+/// Entries of one file seen so far, grouped by [`DuplicateKey`].
+///
+/// An entry repeats an earlier one only when its whole content is the same: two entries of a file
+/// with equal title, address and username but, say, different passwords are both kept.
+#[derive(Default)]
+struct Seen<'a>(HashMap<DuplicateKey, Vec<&'a ImportItem>>);
+
+impl<'a> Seen<'a> {
+    fn insert(&mut self, item: &'a ImportItem) -> bool {
+        let same = self.0.entry(item.duplicate_key()).or_default();
+        if same.iter().any(|other| other.same_content(item)) {
+            return false;
+        }
+        same.push(item);
+        true
+    }
+}
+
 /// Indices (into `items`) of items that already exist in the vault or repeat an earlier entry.
 pub fn find_duplicates<S: VaultStore>(store: &S, items: &[ImportItem]) -> Result<Vec<usize>> {
-    let mut seen = existing_keys(store)?;
+    let existing = existing_keys(store)?;
+    let mut seen = Seen::default();
     let mut dup = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        if !seen.insert(item.duplicate_key()) {
+        if existing.contains(&item.duplicate_key()) || !seen.insert(item) {
             dup.push(i);
         }
     }
@@ -151,16 +203,17 @@ pub fn import_items<S: VaultStore>(
     vault_id: Option<&str>,
 ) -> Result<ImportReport> {
     let mut report = ImportReport::default();
-    let mut seen = if skip_duplicates {
+    let existing = if skip_duplicates {
         existing_keys(store)?
     } else {
         HashSet::new()
     };
     let categories = store.list_categories()?;
     let mut tags = store.list_tags()?;
+    let mut seen = Seen::default();
 
     for item in items {
-        if skip_duplicates && !seen.insert(item.duplicate_key()) {
+        if skip_duplicates && (existing.contains(&item.duplicate_key()) || !seen.insert(item)) {
             report.skipped_duplicates += 1;
             continue;
         }
