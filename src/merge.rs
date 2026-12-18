@@ -20,8 +20,9 @@
 use std::collections::BTreeMap;
 
 use crate::models::{
-    Attachment, Category, CategoryField, IdentityKeyRecord, Item, ItemField, ItemTag, NoteBlock,
-    NoteImage, Passkey, PremiumRecord, Snapshot, Tag, VaultMeta, DEFAULT_VAULT_ID,
+    Attachment, BreachRecord, Category, CategoryField, IdentityKeyRecord, Item, ItemField, ItemTag,
+    NoteBlock, NoteImage, Passkey, PremiumRecord, ScoreSnapshot, Snapshot, Tag, VaultMeta,
+    DEFAULT_VAULT_ID, SCORE_HISTORY_DAYS,
 };
 
 /// A record that participates in LWW merge.
@@ -145,7 +146,15 @@ pub fn merge(local: &Snapshot, remote: &Snapshot) -> Snapshot {
         passkeys: merge_records(&local.passkeys, &remote.passkeys),
         identity_keys: merge_records(&local.identity_keys, &remote.identity_keys),
         premium_records: merge_records(&local.premium_records, &remote.premium_records),
+        score_history: merge_records(&local.score_history, &remote.score_history),
+        breach_records: merge_records(&local.breach_records, &remote.breach_records),
     };
+    // Keys sort by day, so the oldest entries are first.
+    let extra = merged
+        .score_history
+        .len()
+        .saturating_sub(SCORE_HISTORY_DAYS);
+    merged.score_history.drain(..extra);
     heal_vaults(&mut merged);
     merged
 }
@@ -167,7 +176,9 @@ pub fn max_future_skew(s: &Snapshot, now_ms: i64) -> i64 {
         .chain(s.attachments.iter().map(|r| r.updated_at))
         .chain(s.passkeys.iter().map(|r| r.updated_at))
         .chain(s.identity_keys.iter().map(|r| r.updated_at))
-        .chain(s.premium_records.iter().map(|r| r.updated_at));
+        .chain(s.premium_records.iter().map(|r| r.updated_at))
+        .chain(s.score_history.iter().map(|r| r.updated_at))
+        .chain(s.breach_records.iter().map(|r| r.updated_at));
     times.map(|t| t - now_ms).max().unwrap_or(0).max(0)
 }
 
@@ -202,6 +213,30 @@ versioned_by_id!(
 impl Versioned for PremiumRecord {
     fn key(&self) -> String {
         self.store.as_str().to_string()
+    }
+    fn updated_at(&self) -> i64 {
+        self.updated_at
+    }
+    fn updated_by(&self) -> &str {
+        &self.updated_by
+    }
+}
+
+impl Versioned for ScoreSnapshot {
+    fn key(&self) -> String {
+        format!("{:020}", self.day)
+    }
+    fn updated_at(&self) -> i64 {
+        self.updated_at
+    }
+    fn updated_by(&self) -> &str {
+        &self.updated_by
+    }
+}
+
+impl Versioned for BreachRecord {
+    fn key(&self) -> String {
+        self.item_id.clone()
     }
     fn updated_at(&self) -> i64 {
         self.updated_at
@@ -647,6 +682,42 @@ mod tests {
         );
         assert_eq!(m.item_fields[0].deleted_at, Some(2));
         assert!(m.item_fields[0].value.is_empty());
+    }
+
+    #[test]
+    fn audit_records_merge_both_ways_and_keep_the_newest_days() {
+        let score = |day, score, updated_at| crate::models::ScoreSnapshot {
+            day,
+            score,
+            updated_at,
+            updated_by: "a".into(),
+        };
+        let breach = |count, updated_at| BreachRecord {
+            item_id: "i".into(),
+            count,
+            password_updated_at: 1,
+            checked_at: Some(updated_at),
+            updated_at,
+            updated_by: "a".into(),
+        };
+        let days = SCORE_HISTORY_DAYS as i64;
+        let a = Snapshot {
+            score_history: (0..days).map(|d| score(d, 50, 1)).collect(),
+            breach_records: vec![breach(3, 1)],
+            ..Default::default()
+        };
+        let b = Snapshot {
+            score_history: vec![score(1, 90, 2), score(days, 70, 2)],
+            breach_records: vec![breach(0, 2)],
+            ..Default::default()
+        };
+        let m = merge(&a, &b);
+        assert_eq!(m, merge(&b, &a));
+        assert_eq!(m, merge(&m, &b));
+        assert_eq!(m.score_history.len(), SCORE_HISTORY_DAYS);
+        assert_eq!(m.score_history.first(), Some(&score(1, 90, 2)));
+        assert_eq!(m.score_history.last(), Some(&score(days, 70, 2)));
+        assert_eq!(m.breach_records, vec![breach(0, 2)]);
     }
 
     #[test]

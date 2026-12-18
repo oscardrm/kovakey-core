@@ -35,6 +35,8 @@ pub struct ItemFilter {
     pub tag: Option<String>,
     /// Only favorites.
     pub favorites_only: bool,
+    /// List favorites before the rest; each group keeps the order chosen by `sort`.
+    pub favorites_first: bool,
     /// Ordering.
     pub sort: SortOrder,
 }
@@ -77,6 +79,10 @@ pub fn filter_items(items: Vec<ItemSummary>, filter: &ItemFilter) -> Vec<ItemSum
         SortOrder::MostUsed => out.sort_by_key(|i| Reverse(i.use_count)),
         SortOrder::RecentlyUsed => out.sort_by_key(|i| Reverse(i.last_used_at)),
         SortOrder::RecentlyModified => out.sort_by_key(|i| Reverse(i.updated_at)),
+    }
+    if filter.favorites_first {
+        // Stable: favorites (`false` sorts first) keep the order chosen above.
+        out.sort_by_key(|i| !i.favorite);
     }
     out
 }
@@ -227,6 +233,22 @@ mod tests {
         assert_eq!(ids(&s(SortOrder::RecentlyUsed)), ["c", "a", "b"]);
         assert_eq!(ids(&s(SortOrder::RecentlyModified)), ["b", "c", "a"]);
         assert_eq!(ids(&s(SortOrder::Title)), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn favorites_first_keeps_the_chosen_order_inside_each_group() {
+        let s = |sort, favorites_first| {
+            let f = ItemFilter {
+                sort,
+                favorites_first,
+                ..Default::default()
+            };
+            filter_items(sample(), &f)
+        };
+        // `b` is the only favorite.
+        assert_eq!(ids(&s(SortOrder::RecentlyUsed, true)), ["b", "c", "a"]);
+        assert_eq!(ids(&s(SortOrder::RecentlyUsed, false)), ["c", "a", "b"]);
+        assert_eq!(ids(&s(SortOrder::Title, true)), ["b", "a", "c"]);
     }
 
     #[test]
