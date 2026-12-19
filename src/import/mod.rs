@@ -1,8 +1,8 @@
 //! Importers for other password managers (ADR 0005). Parsing and mapping live here so every UI
 //! shares them; UIs only pick a file, show the [`ImportPreview`] and call [`import_items`].
 //!
-//! [`parse`] recognizes Enpass JSON, KovaKey JSON, Bitwarden (CSV and JSON) and the password CSV
-//! of Chrome/Edge, Firefox, Safari and 1Password; encrypted KovaKey files go through
+//! [`parse`] recognizes Enpass JSON, KovaKey JSON, Bitwarden (CSV and JSON), 1Password `.1pux`
+//! and the password CSV of Chrome/Edge, Firefox, Safari and 1Password; encrypted KovaKey files go through
 //! [`kovakey::parse_encrypted`]. Values are never logged: every type holding imported secrets
 //! redacts its `Debug` output and is wiped on drop.
 
@@ -13,11 +13,15 @@ mod detect;
 pub mod enpass;
 pub mod kovakey;
 mod mapping;
+mod onepux;
+mod zip;
 
 pub use detect::{parse, ImportFormat};
 
 #[cfg(test)]
 mod format_tests;
+#[cfg(test)]
+mod onepux_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

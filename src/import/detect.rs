@@ -3,7 +3,9 @@
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 
-use super::{bitwarden, csv_formats, enpass, kovakey, ImportPreview, MAX_IMPORT_BYTES};
+use super::{
+    bitwarden, csv_formats, enpass, kovakey, onepux, zip, ImportPreview, MAX_IMPORT_BYTES,
+};
 use crate::error::{Error, Result};
 use crate::export::DOC_FORMAT;
 
@@ -22,6 +24,8 @@ pub enum ImportFormat {
     Safari,
     /// 1Password (CSV).
     OnePasswordCsv,
+    /// 1Password (`.1pux`).
+    OnePasswordPux,
     /// Bitwarden (CSV).
     BitwardenCsv,
     /// Bitwarden (unencrypted JSON).
@@ -50,6 +54,9 @@ struct ProbeItem {
 pub fn parse(bytes: &[u8]) -> Result<(ImportFormat, ImportPreview)> {
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(Error::InvalidInput);
+    }
+    if zip::is_zip(bytes) {
+        return Ok((ImportFormat::OnePasswordPux, onepux::parse(bytes)?));
     }
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let first = bytes.iter().find(|b| !b.is_ascii_whitespace());

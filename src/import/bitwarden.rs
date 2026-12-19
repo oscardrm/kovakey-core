@@ -6,9 +6,9 @@
 
 use serde::de::IgnoredAny;
 use serde::Deserialize;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
-use super::mapping::{field, mark_archived, Login};
+use super::mapping::{field, mark_archived, Login, Secret};
 use super::{ImportItem, ImportPreview};
 use crate::error::{Error, Result};
 use crate::models::{InputKind, ItemType};
@@ -49,11 +49,6 @@ struct Entry {
     ssh_key: Option<SshKey>,
     password_history: Option<Vec<History>>,
 }
-
-/// A string that is wiped on drop.
-#[derive(Deserialize, Default, Zeroize, ZeroizeOnDrop)]
-#[serde(transparent)]
-struct Secret(String);
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
