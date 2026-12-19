@@ -33,6 +33,8 @@ p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 # Snapshot wire format (ADR 0001): compact, deterministic, no_std-friendly, wasm-safe.
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+# 1Password `.1pux` import (ADR 0057): inflate only, pure Rust, no_std, wasm-safe.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 # Import parsing (ADR 0005): JSON only, no_std-friendly, wasm-safe.
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 rusqlite = { version = "0.42.0", features = ["bundled-sqlcipher-vendored-openssl"], optional = true }

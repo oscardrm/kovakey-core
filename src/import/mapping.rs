@@ -1,6 +1,7 @@
 //! Login mapping shared by the browser and Bitwarden importers.
 
-use zeroize::Zeroizing;
+use serde::Deserialize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::ImportItem;
 use crate::autofill;
@@ -17,6 +18,11 @@ pub(super) fn mark_archived(tags: &mut Vec<String>) {
         tags.push(ARCHIVED_TAG.to_string());
     }
 }
+
+/// A deserialized string that is wiped on drop.
+#[derive(Deserialize, Default, Zeroize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub(super) struct Secret(pub String);
 
 /// A login as read from an export, before mapping. Secrets are wiped on drop.
 #[derive(Default)]
