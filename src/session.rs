@@ -200,7 +200,7 @@ impl<S: VaultStore> Session<S> {
         }
         let result = shared
             .merge_file(file, side_blob)
-            .and_then(|()| self.rekey_member_vault(shared, members));
+            .and_then(|_| self.rekey_member_vault(shared, members));
         shared.lock();
         result
     }
@@ -858,13 +858,15 @@ impl<S: VaultStore> Session<S> {
     /// Decrypt a downloaded `.vault` file of **this** vault and merge it into the local store
     /// (item-level last-writer-wins, atomic). `side_blob` looks up sealed side blobs by name.
     ///
-    /// The remote header is *not* adopted: if the password was changed on another device, this
-    /// device keeps its own header until the user re-syncs (see ADR 0001, "open questions").
+    /// The header merges per wrap (see [`VaultHeader::merge_remote`]). Returns the merged header
+    /// when it changed. **The host must persist it** where it persists the header after a password
+    /// change; until then the stored header still opens the local copy, and the next merge returns
+    /// it again.
     pub fn merge_remote_vault(
         &mut self,
         file: &[u8],
         side_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
-    ) -> Result<()> {
+    ) -> Result<Option<VaultHeader>> {
         // The personal vault syncs for free (ADR 0054); a shared one needs Premium.
         if self.header.is_member() {
             crate::premium::require_shared()?;
@@ -878,7 +880,7 @@ impl<S: VaultStore> Session<S> {
         &mut self,
         file: &[u8],
         side_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
-    ) -> Result<()> {
+    ) -> Result<Option<VaultHeader>> {
         self.check_same_vault(file)?;
         let member = self.header.is_member();
         let keeps_results = self.keeps_audit_results();
@@ -893,7 +895,17 @@ impl<S: VaultStore> Session<S> {
             remote.identity_keys.clear();
             remote.premium_records.clear();
         }
-        st.store.merge_remote(&remote)
+        st.store.merge_remote(&remote)?;
+        if member {
+            return Ok(None);
+        }
+        // The file opened with this vault's data key, whose payload AAD covers the whole header, so
+        // its header is authentic: take the newer wraps (ADR 0058).
+        let merged = self.header.merge_remote(&vault_file::read_header(file)?)?;
+        if let Some(header) = &merged {
+            self.header = header.clone();
+        }
+        Ok(merged)
     }
 
     /// The Premium expiry entries recorded in this personal vault. On a member (shared) vault
@@ -1655,6 +1667,139 @@ mod tests {
             r.change_password("", "another-fake").err(),
             Some(Error::Decryption)
         );
+    }
+
+    /// A second device on the same vault, opened from `file` with `pw`.
+    fn second_device(file: &[u8], pw: &str) -> Session<MemStore> {
+        Session::<MemStore>::from_vault_file(
+            file,
+            UnlockSecret::Password(pw),
+            "dev-b",
+            &|_| None,
+            |_| Ok(MemStore::new()),
+        )
+        .unwrap()
+    }
+
+    fn opens_with(s: &Session<MemStore>, pw: &str) -> bool {
+        let sealed = s.export_vault().unwrap();
+        vault_file::read_header(&sealed.file)
+            .unwrap()
+            .unlock(pw.as_bytes())
+            .is_ok()
+    }
+
+    #[test]
+    fn merge_adopts_the_newer_password_wrap() {
+        let (mut a, _) = new_mem();
+        add_login(&mut a, 10, "Mail", "fake-secret");
+        let mut b = second_device(&a.export_vault().unwrap().file, PW);
+        a.change_password(PW, "new-fake-pass").unwrap();
+        let from_a = a.export_vault().unwrap();
+
+        // B merges A's file and exports its own copy.
+        let adopted = b.merge_remote_vault(&from_a.file, &|_| None).unwrap();
+        assert_eq!(
+            adopted.as_ref(),
+            Some(b.header()),
+            "the host gets the header to persist"
+        );
+        assert!(opens_with(&b, "new-fake-pass"));
+        assert!(!opens_with(&b, PW));
+        // A merging B's export has nothing to persist.
+        let from_b = b.export_vault().unwrap();
+        assert_eq!(a.merge_remote_vault(&from_b.file, &|_| None).unwrap(), None);
+        assert!(opens_with(&a, "new-fake-pass"));
+        // A second merge of the same file changes nothing.
+        assert_eq!(b.merge_remote_vault(&from_a.file, &|_| None).unwrap(), None);
+    }
+
+    #[test]
+    fn merge_ignores_an_older_header() {
+        let (mut a, _) = new_mem();
+        let before = a.export_vault().unwrap();
+        a.change_password(PW, "new-fake-pass").unwrap();
+        assert_eq!(a.merge_remote_vault(&before.file, &|_| None).unwrap(), None);
+        assert!(opens_with(&a, "new-fake-pass"));
+    }
+
+    #[test]
+    fn merge_keeps_both_a_password_wrap_and_a_recovery_wrap_changed_on_two_devices() {
+        for a_merges_first in [true, false] {
+            let (mut a, old_recovery) = new_mem();
+            let mut b = second_device(&a.export_vault().unwrap().file, PW);
+            a.change_password(PW, "new-fake-pass").unwrap();
+            let (_, new_recovery) = b.rotate_recovery_key(PW).unwrap();
+            let (fa, fb) = (a.export_vault().unwrap(), b.export_vault().unwrap());
+            if a_merges_first {
+                a.merge_remote_vault(&fb.file, &|_| None).unwrap();
+                b.merge_remote_vault(&fa.file, &|_| None).unwrap();
+            } else {
+                b.merge_remote_vault(&fa.file, &|_| None).unwrap();
+                a.merge_remote_vault(&fb.file, &|_| None).unwrap();
+            }
+            assert_eq!(a.header(), b.header(), "both devices end with one header");
+            assert!(opens_with(&a, "new-fake-pass") && !opens_with(&a, PW));
+            let open = |k: &str| {
+                Session::<MemStore>::unlock_with_recovery(a.header(), k, "d", |_| {
+                    Ok(MemStore::new())
+                })
+            };
+            assert!(open(&new_recovery).is_ok());
+            assert!(open(&old_recovery).is_err());
+        }
+    }
+
+    #[test]
+    fn merge_converges_on_one_header() {
+        let (mut a, _) = new_mem();
+        let mut b = second_device(&a.export_vault().unwrap().file, PW);
+        a.change_password(PW, "fake-pass-from-a").unwrap();
+        b.change_password(PW, "fake-pass-from-b").unwrap();
+        let (fa, fb) = (a.export_vault().unwrap(), b.export_vault().unwrap());
+        a.merge_remote_vault(&fb.file, &|_| None).unwrap();
+        b.merge_remote_vault(&fa.file, &|_| None).unwrap();
+        assert_eq!(a.header(), b.header());
+        assert!(opens_with(&a, "fake-pass-from-a") != opens_with(&a, "fake-pass-from-b"));
+    }
+
+    #[test]
+    fn the_merged_header_unlocks_and_keeps_device_wraps() {
+        let (mut a, _) = new_mem();
+        let enrolled = a.enroll_device_unlock(PW).unwrap();
+        let mut b = second_device(&a.export_vault().unwrap().file, PW);
+        a.change_password(PW, "new-fake-pass").unwrap();
+        let header = b
+            .merge_remote_vault(&a.export_vault().unwrap().file, &|_| None)
+            .unwrap()
+            .unwrap();
+        // The host stored the header: the next unlock takes the new password, and the old quick
+        // unlock wrap still opens (the data key did not change).
+        let open =
+            |pw: &str| Session::<MemStore>::unlock(&header, pw, "d", |_| Ok(MemStore::new()));
+        assert!(open("new-fake-pass").is_ok());
+        assert!(open(PW).is_err());
+        assert!(header
+            .unlock_with_device_key(&enrolled.device_key, &enrolled.wrapped)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_header_that_does_not_belong_to_the_payload_is_not_adopted() {
+        let (mut a, _) = new_mem();
+        let old = a.export_vault().unwrap().file;
+        let mut b = second_device(&old, PW);
+        b.change_password(PW, "other-fake-pass").unwrap();
+        let newer = b.export_vault().unwrap().file;
+        // The newer header (higher revision) glued onto the older payload: the payload's AAD
+        // covers the header, so the file does not open and nothing is adopted.
+        let mut forged = newer[..crate::keys::REVISION_HEADER_LEN].to_vec();
+        forged.extend_from_slice(&old[crate::keys::HEADER_LEN..]);
+        assert_eq!(
+            a.merge_remote_vault(&forged, &|_| None).err(),
+            Some(Error::Decryption)
+        );
+        assert!(opens_with(&a, PW));
     }
 
     #[test]

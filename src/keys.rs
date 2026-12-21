@@ -22,6 +22,12 @@
 //!   public key (see [`crate::member_keys`]). The epoch increases on every re-key. Readers that
 //!   only know version 1 reject it with [`Error::UnsupportedVersion`].
 //!
+//! - **Password header with revisions** (format version 3, fixed 177 bytes): version 1 followed by
+//!   `password_rev u32 BE | recovery_rev u32 BE`. Each change of a wrap bumps its revision, and
+//!   [`VaultHeader::merge_remote`] keeps the newer wrap of each slot. A header whose revisions are
+//!   both 0 is written as version 1, so vaults never changed stay readable by builds that predate
+//!   revisions; builds that do not know version 3 reject it with [`Error::UnsupportedVersion`].
+//!
 //! The whole header is part of the payload AAD (see `vault_file`), so a payload cannot be moved
 //! to another header kind, vault or epoch.
 
@@ -35,10 +41,14 @@ const MAGIC: &[u8; 4] = b"TVLT";
 pub const FORMAT_VERSION: u8 = 1;
 /// Format version of the member header (data key wrapped per member, no password).
 pub const MEMBER_FORMAT_VERSION: u8 = 2;
+/// Format version of the password header with wrap revisions (ADR 0058).
+pub const REVISION_FORMAT_VERSION: u8 = 3;
 const ID_LEN: usize = 16;
 const WRAPPED_LEN: usize = NONCE_LEN + KEY_LEN + TAG_LEN;
 /// Serialized size of a password header.
 pub const HEADER_LEN: usize = 4 + 1 + ID_LEN + PARAMS_LEN + WRAPPED_LEN * 2;
+/// Serialized size of a password header with revisions.
+pub const REVISION_HEADER_LEN: usize = HEADER_LEN + 8;
 /// Serialized size of a member header.
 pub const MEMBER_HEADER_LEN: usize = 4 + 1 + ID_LEN + 4;
 
@@ -52,6 +62,7 @@ pub fn header_len(bytes: &[u8]) -> Result<usize> {
     match *bytes.get(4).ok_or(Error::Corrupted)? {
         FORMAT_VERSION => Ok(HEADER_LEN),
         MEMBER_FORMAT_VERSION => Ok(MEMBER_HEADER_LEN),
+        REVISION_FORMAT_VERSION => Ok(REVISION_HEADER_LEN),
         _ => Err(Error::UnsupportedVersion),
     }
 }
@@ -95,12 +106,23 @@ pub struct DeviceEnrollment {
     pub wrapped: Vec<u8>,
 }
 
-/// The password slots of a version-1 header.
+/// The password slots of a version-1 or version-3 header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PasswordSlots {
     kdf: KdfParams,
     wrapped_by_password: [u8; WRAPPED_LEN],
     wrapped_by_recovery: [u8; WRAPPED_LEN],
+    /// Times the password wrap changed (0 in a version-1 header).
+    password_rev: u32,
+    /// Times the Recovery Key wrap changed (0 in a version-1 header).
+    recovery_rev: u32,
+}
+
+impl PasswordSlots {
+    /// What decides a tie between equal revisions: the slot's bytes, equal on every device.
+    fn password_slot_bytes(&self) -> Vec<u8> {
+        [&self.kdf.to_bytes()[..], &self.wrapped_by_password].concat()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +206,8 @@ impl VaultHeader {
             wrapped_by_password: wrap(&kek_pw, &data_key, &aad(&id, b"pw", &kdf.to_bytes()))?,
             wrapped_by_recovery: wrap(&kek_rk, &data_key, &aad(&id, b"rk", &[]))?,
             kdf,
+            password_rev: 0,
+            recovery_rev: 0,
         };
         let header = Self {
             vault_id: id,
@@ -322,6 +346,8 @@ impl VaultHeader {
                 kdf,
                 wrapped_by_password: wrapped,
                 wrapped_by_recovery: s.wrapped_by_recovery,
+                password_rev: s.password_rev.checked_add(1).ok_or(Error::InvalidInput)?,
+                recovery_rev: s.recovery_rev,
             }),
         })
     }
@@ -339,6 +365,7 @@ impl VaultHeader {
                 vault_id: self.vault_id,
                 kind: HeaderKind::Password(PasswordSlots {
                     wrapped_by_recovery: wrapped,
+                    recovery_rev: s.recovery_rev.checked_add(1).ok_or(Error::InvalidInput)?,
                     ..s.clone()
                 }),
             },
@@ -354,15 +381,28 @@ impl VaultHeader {
     /// Serialize to the on-disk header format.
     pub fn to_bytes(&self) -> Vec<u8> {
         match &self.kind {
-            HeaderKind::Password(s) => [
-                MAGIC.as_slice(),
-                &[FORMAT_VERSION],
-                &self.vault_id,
-                &s.kdf.to_bytes(),
-                &s.wrapped_by_password,
-                &s.wrapped_by_recovery,
-            ]
-            .concat(),
+            HeaderKind::Password(s) => {
+                // Never-changed vaults stay at version 1 (readable by builds without revisions).
+                let revised = s.password_rev != 0 || s.recovery_rev != 0;
+                let mut out = [
+                    MAGIC.as_slice(),
+                    &[if revised {
+                        REVISION_FORMAT_VERSION
+                    } else {
+                        FORMAT_VERSION
+                    }],
+                    &self.vault_id,
+                    &s.kdf.to_bytes(),
+                    &s.wrapped_by_password,
+                    &s.wrapped_by_recovery,
+                ]
+                .concat();
+                if revised {
+                    out.extend_from_slice(&s.password_rev.to_be_bytes());
+                    out.extend_from_slice(&s.recovery_rev.to_be_bytes());
+                }
+                out
+            }
             HeaderKind::Members { epoch } => [
                 MAGIC.as_slice(),
                 &[MEMBER_FORMAT_VERSION],
@@ -391,15 +431,62 @@ impl VaultHeader {
             });
         }
         let (kdf, rest) = rest.split_at_checked(PARAMS_LEN).ok_or(Error::Corrupted)?;
-        let (wp, wr) = rest.split_at_checked(WRAPPED_LEN).ok_or(Error::Corrupted)?;
+        let (wp, rest) = rest.split_at_checked(WRAPPED_LEN).ok_or(Error::Corrupted)?;
+        let (wr, revs) = rest.split_at_checked(WRAPPED_LEN).ok_or(Error::Corrupted)?;
+        let (password_rev, recovery_rev) = if bytes.get(4) == Some(&REVISION_FORMAT_VERSION) {
+            let (p, r) = revs.split_at_checked(4).ok_or(Error::Corrupted)?;
+            (
+                u32::from_be_bytes(p.try_into().map_err(|_| Error::Corrupted)?),
+                u32::from_be_bytes(r.try_into().map_err(|_| Error::Corrupted)?),
+            )
+        } else {
+            (0, 0)
+        };
         Ok(Self {
             vault_id,
             kind: HeaderKind::Password(PasswordSlots {
                 kdf: KdfParams::from_bytes(kdf)?,
                 wrapped_by_password: wp.try_into().map_err(|_| Error::Corrupted)?,
                 wrapped_by_recovery: wr.try_into().map_err(|_| Error::Corrupted)?,
+                password_rev,
+                recovery_rev,
             }),
         })
+    }
+
+    /// Merge the header of a remote file of the same vault: each slot keeps the wrap with the higher
+    /// revision, and the bytes of the wrap decide an equal revision from 1 up, so every device ends
+    /// with the same header. Two headers both at revision 0 cannot be ordered: the local one stays.
+    /// Returns the merged header when it differs from `self`, else `None`. Only call it with a
+    /// header that came from a file that opened with this vault's data key. Another vault or a
+    /// member header is [`Error::InvalidInput`].
+    pub fn merge_remote(&self, remote: &Self) -> Result<Option<Self>> {
+        if self.vault_id != remote.vault_id {
+            return Err(Error::InvalidInput);
+        }
+        let (local, theirs) = (self.slots()?, remote.slots()?);
+        let mut merged = local.clone();
+        if theirs.password_rev > local.password_rev
+            || (theirs.password_rev == local.password_rev
+                && theirs.password_rev > 0
+                && theirs.password_slot_bytes() > local.password_slot_bytes())
+        {
+            merged.kdf = theirs.kdf.clone();
+            merged.wrapped_by_password = theirs.wrapped_by_password;
+            merged.password_rev = theirs.password_rev;
+        }
+        if theirs.recovery_rev > local.recovery_rev
+            || (theirs.recovery_rev == local.recovery_rev
+                && theirs.recovery_rev > 0
+                && theirs.wrapped_by_recovery > local.wrapped_by_recovery)
+        {
+            merged.wrapped_by_recovery = theirs.wrapped_by_recovery;
+            merged.recovery_rev = theirs.recovery_rev;
+        }
+        Ok((&merged != local).then_some(Self {
+            vault_id: self.vault_id,
+            kind: HeaderKind::Password(merged),
+        }))
     }
 }
 #[cfg(test)]
@@ -479,6 +566,67 @@ mod tests {
         // Survives serialization.
         let parsed = VaultHeader::from_bytes(&h2.to_bytes()).unwrap();
         assert!(parsed.unlock_with_recovery(&new).is_ok());
+    }
+
+    #[test]
+    fn a_vault_never_changed_stays_version_1_and_a_change_makes_it_version_3() {
+        let (h, k, _) = new_vault();
+        assert_eq!(h.to_bytes().len(), HEADER_LEN);
+        assert_eq!(h.to_bytes()[4], FORMAT_VERSION);
+        let changed = h.change_password(&k, b"new-fake-pass").unwrap();
+        let bytes = changed.to_bytes();
+        assert_eq!(
+            (bytes.len(), bytes[4]),
+            (REVISION_HEADER_LEN, REVISION_FORMAT_VERSION)
+        );
+        assert_eq!(header_len(&bytes).unwrap(), REVISION_HEADER_LEN);
+        let parsed = VaultHeader::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed, changed);
+        let s = parsed.slots().unwrap();
+        assert_eq!((s.password_rev, s.recovery_rev), (1, 0));
+        assert!(parsed.unlock(b"new-fake-pass").is_ok());
+        // A truncated or padded version-3 header is refused.
+        assert_eq!(
+            VaultHeader::from_bytes(&bytes[..bytes.len() - 1]).unwrap_err(),
+            Error::Corrupted
+        );
+        let (rotated, _) = changed.rotate_recovery(&k).unwrap();
+        let s = rotated.slots().unwrap();
+        assert_eq!((s.password_rev, s.recovery_rev), (1, 1));
+    }
+
+    #[test]
+    fn merge_remote_keeps_the_higher_revision_of_each_slot() {
+        let (h, k, _) = new_vault();
+        let by_password = h.change_password(&k, b"new-fake-pass").unwrap();
+        let (by_recovery, _) = h.rotate_recovery(&k).unwrap();
+        // Different slots combine, whichever side is local.
+        let one = by_password.merge_remote(&by_recovery).unwrap().unwrap();
+        let two = by_recovery.merge_remote(&by_password).unwrap().unwrap();
+        assert_eq!(one, two);
+        assert!(one.unlock(b"new-fake-pass").is_ok());
+        let s = one.slots().unwrap();
+        assert_eq!((s.password_rev, s.recovery_rev), (1, 1));
+        // The older header changes nothing; so does an identical one.
+        assert_eq!(by_password.merge_remote(&h).unwrap(), None);
+        assert_eq!(by_password.merge_remote(&by_password).unwrap(), None);
+        // Two unordered headers at revision 0 keep the local one.
+        let (h0, _, _) = new_vault();
+        assert_eq!(h0.merge_remote(&h0.clone()).unwrap(), None);
+        let mut same_id = h0.clone();
+        if let HeaderKind::Password(s) = &mut same_id.kind {
+            s.wrapped_by_recovery[0] ^= 1;
+        }
+        assert_eq!(h0.merge_remote(&same_id).unwrap(), None);
+        assert_eq!(same_id.merge_remote(&h0).unwrap(), None);
+        // Another vault, or a member header, is refused.
+        let (other, _, _) = new_vault();
+        assert_eq!(h.merge_remote(&other).unwrap_err(), Error::InvalidInput);
+        let (member, _) = VaultHeader::create_member().unwrap();
+        assert_eq!(
+            member.merge_remote(&member).unwrap_err(),
+            Error::InvalidInput
+        );
     }
 
     #[test]
@@ -658,7 +806,7 @@ mod tests {
             Error::Corrupted
         );
         let mut v = b.clone();
-        v[4] = 3;
+        v[4] = 4;
         assert_eq!(
             VaultHeader::from_bytes(&v).unwrap_err(),
             Error::UnsupportedVersion
