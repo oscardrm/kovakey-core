@@ -997,6 +997,9 @@ impl<S: VaultStore> Session<S> {
             UnlockSecret::RecoveryKey(r) => {
                 (header.unlock_with_recovery(&RecoveryKey::parse(r)?)?, true)
             }
+            UnlockSecret::DeviceKey { key, wrapped } => {
+                (header.unlock_with_device_key(key, wrapped)?, false)
+            }
             UnlockSecret::MemberWrap {
                 identity,
                 wrap,
@@ -1037,6 +1040,14 @@ pub enum UnlockSecret<'a> {
     Password(&'a str),
     /// The Recovery Key (display form).
     RecoveryKey(&'a str),
+    /// A device key and its device-local wrap (quick unlock, ADR 0003). Any failure is
+    /// [`Error::Decryption`], like a wrong password.
+    DeviceKey {
+        /// The device key released by the host's hardware-protected storage.
+        key: &'a DeviceKey,
+        /// The device-local wrap made by [`Session::enroll_device_unlock`].
+        wrapped: &'a [u8],
+    },
     /// A member vault: this person's identity key and the wrap made for its public key.
     MemberWrap {
         /// The member's private identity key.
@@ -1240,6 +1251,37 @@ mod tests {
             .unwrap()
             .identity_keys
             .is_empty());
+    }
+
+    #[test]
+    fn vault_file_opens_with_a_device_key_and_refuses_a_wrong_one() {
+        let (mut a, _) = new_mem();
+        add_login(&mut a, 10, "Mail", "fake-secret");
+        let e = a.enroll_device_unlock(PW).unwrap();
+        let sealed = a.export_vault().unwrap();
+        let open = |key: &DeviceKey, wrapped: &[u8]| {
+            Session::<MemStore>::from_vault_file(
+                &sealed.file,
+                UnlockSecret::DeviceKey { key, wrapped },
+                "dev-b",
+                &|n| blobs(&sealed).get(n).cloned(),
+                |_| Ok(MemStore::new()),
+            )
+        };
+        let s = open(&e.device_key, &e.wrapped).unwrap();
+        assert!(!s.is_locked());
+        assert_eq!(s.search(&ItemFilter::default()).unwrap().len(), 1);
+        // Not "via recovery": enrolling again still needs the Master Password.
+        assert_eq!(
+            s.enroll_device_unlock("wrong").err(),
+            Some(Error::Decryption)
+        );
+        let other = DeviceKey::generate().unwrap();
+        assert_eq!(open(&other, &e.wrapped).err(), Some(Error::Decryption));
+        assert_eq!(
+            open(&e.device_key, &e.wrapped[..40]).err(),
+            Some(Error::Decryption)
+        );
     }
 
     #[test]
