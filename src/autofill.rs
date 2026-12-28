@@ -47,6 +47,31 @@ pub struct SavedLogin {
     pub updated: bool,
 }
 
+/// How well a saved login fits the account a sign-in page (or a passkey request) names: `2` when the
+/// login name is exactly that account, `1` when the title or the login name equals the part before
+/// the `@`, or the title equals the whole account, `0` when unrelated. Case and surrounding
+/// whitespace are ignored; there is no substring matching. `account` comes from the page and is
+/// untrusted: it only orders logins that already match the site, it never widens what is offered.
+pub fn account_rank(account: &str, title: &str, login_name: &str) -> u8 {
+    let account = account.trim().to_lowercase();
+    if account.is_empty() {
+        return 0;
+    }
+    let local = account.split('@').next().unwrap_or(&account);
+    if local.is_empty() {
+        return 0;
+    }
+    let name = login_name.trim().to_lowercase();
+    let label = title.trim().to_lowercase();
+    if name == account {
+        2
+    } else if name == local || label == account || label == local {
+        1
+    } else {
+        0
+    }
+}
+
 /// Whether `package` is a valid Android package name: at least two `.`-separated segments, each
 /// `[A-Za-z][A-Za-z0-9_]*`, at most 255 characters.
 pub fn is_valid_package(package: &str) -> bool {
@@ -782,6 +807,31 @@ mod tests {
             );
         }
         assert!(s.store().unwrap().list_items().unwrap().is_empty());
+    }
+
+    #[test]
+    fn account_rank_orders_logins_for_the_named_account() {
+        let acct = "Work.Oscar@Gmail.com";
+        assert_eq!(account_rank(acct, "Google", " work.oscar@gmail.com "), 2);
+        assert_eq!(account_rank(acct, "Google", "work.oscar"), 1);
+        assert_eq!(account_rank(acct, "work.oscar", "other"), 1);
+        assert_eq!(account_rank(acct, "WORK.OSCAR@GMAIL.COM", "other"), 1);
+        assert_eq!(account_rank(acct, "Google", "oscar"), 0);
+        assert_eq!(
+            account_rank(acct, "Google Work.Oscar", ""),
+            0,
+            "no substrings"
+        );
+        assert_eq!(
+            account_rank("", "", ""),
+            0,
+            "an empty account matches nothing"
+        );
+        assert_eq!(account_rank("   ", "x", ""), 0);
+        assert_eq!(account_rank("@x.example", "", ""), 0, "no local part");
+        assert_eq!(account_rank("a@", "", ""), 0, "empty login and title");
+        assert_eq!(account_rank("bob", "bob", ""), 1);
+        assert_eq!(account_rank("bob", "x", "bob"), 2);
     }
 
     #[test]
